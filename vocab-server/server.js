@@ -46,7 +46,7 @@ const upload = multer({ dest: uploadDir });
 // ??????????????
 require('dotenv').config({ path: path.join(__dirname, '.env') });
 
-const KNOWLEAGE_PRO_SCENARIOS_DATASET_ID = 'c53857b1-f54f-42ef-a6e8-fe54e9333862';
+const KNOWLEAGE_PRO_SCENARIOS_DATASET_ID = process.env.DIFY_KB_DATASET_ID || 'b336a681-9550-45ec-b10b-50ced58722bb';
 
 const app = express();
 app.use(cors());
@@ -1300,7 +1300,7 @@ function recallMemoryForUser(userId, query, topK = 5) {
 }
 
 const DREAMING_MIN_PATTERN_COUNT = 2;
-const MEMORY_KB_DATASET_ID_DEFAULT = '99abd904-f0e0-45f3-95a8-660b44b17cc5';
+const MEMORY_KB_DATASET_ID_DEFAULT = 'b336a681-9550-45ec-b10b-50ced58722bb';
 const L0_TURNS_MAX = 100;
 const L1_SUMMARIES_MAX = 40;
 const DREAM_BACKOFF_HTTP_STATUSES = new Set([429, 502, 503, 504]);
@@ -1522,7 +1522,7 @@ function persistMemoryLayersOnly(uid, row, memoryLayers) {
 }
 
 async function postEpisodeSummaryToKb(userId, episode, profileContent) {
-  const apiKey = process.env.DIFY_KB_API_KEY || 'dataset-Jk5ehEEDT72wmXI5P68hcTlI';
+  const apiKey = process.env.DIFY_KB_API_KEY || '';
   const baseUrl = process.env.DIFY_API_BASE_URL || process.env.VITE_DIFY_API_BASE_URL || 'https://dify.234124123.xyz/v1';
   const datasetId = process.env.DIFY_KB_DATASET_ID || MEMORY_KB_DATASET_ID_DEFAULT;
   const summary = getEpisodeText(episode);
@@ -3483,11 +3483,39 @@ function requireVocabUserId(req, res) {
 
 
 // 统计：按当前登录账号隔离
+
+// ponytail: lightweight in-memory micro-cache for high-frequency readonly routes
+const _routeMicroCache = new Map();
+function getRouteCache(key) {
+  const item = _routeMicroCache.get(key);
+  if (!item) return null;
+  if (Date.now() > item.expireAt) {
+    _routeMicroCache.delete(key);
+    return null;
+  }
+  return item.value;
+}
+function setRouteCache(key, value, ttlMs = 15000) {
+  _routeMicroCache.set(key, { value, expireAt: Date.now() + ttlMs });
+}
+function invalidateRouteCache(prefix) {
+  for (const k of _routeMicroCache.keys()) {
+    if (k.startsWith(prefix)) {
+      _routeMicroCache.delete(k);
+    }
+  }
+}
+
 app.get('/api/vocab/stats', (req, res) => {
   try {
     const userId = requireVocabUserId(req, res);
     if (!userId) return;
     const category = parseVocabCategory(req.query.category);
+    const cacheKey = `vocab_stats:${userId}:${category || 'all'}`;
+    const cached = getRouteCache(cacheKey);
+    if (cached) {
+      return res.json(cached);
+    }
     const total = category
       ? db.prepare('SELECT COUNT(*) as count FROM vocabulary WHERE user_id = ? AND category = ?').get(userId, category)?.count || 0
       : db.prepare('SELECT COUNT(*) as count FROM vocabulary WHERE user_id = ?').get(userId)?.count || 0;
@@ -3495,7 +3523,9 @@ app.get('/api/vocab/stats', (req, res) => {
     const dueToday = category
       ? db.prepare('SELECT COUNT(*) as count FROM vocabulary WHERE user_id = ? AND category = ? AND next_review_date <= ? AND repetitions < 999').get(userId, category, now)?.count || 0
       : db.prepare('SELECT COUNT(*) as count FROM vocabulary WHERE user_id = ? AND next_review_date <= ? AND repetitions < 999').get(userId, now)?.count || 0;
-    res.json({ total, dueToday });
+    const payload = { total, dueToday };
+    setRouteCache(cacheKey, payload, 15000);
+    res.json(payload);
   } catch (error) {
     res.status(500).json({ error: 'Database error' });
   }
@@ -3685,6 +3715,9 @@ app.get('/api/vocab/item/:id', (req, res) => {
 
 // 单条词汇存入生词本（绑定 userId）
 app.post('/api/vocab/add', (req, res) => {
+  if (req.body && req.body.userId) {
+    invalidateRouteCache('vocab_stats:' + req.body.userId);
+  }
   try {
     const userId = requireVocabUserId(req, res);
     if (!userId) return;
@@ -4905,7 +4938,7 @@ app.post('/api/theme/custom-add', async (req, res) => {
     return res.status(400).json({ success: false, error: '缺少必要参数 themeName 或 file' });
   }
 
-  const DATASET_KEY = 'dataset-Jk5ehEEDT72wmXI5P68hcTlI';
+  const DATASET_KEY = process.env.DIFY_KB_API_KEY || '';
   const WORKFLOW_KEY = process.env.DIFY_KNOWLEDGE_IMPORT_API_KEY;
   const BASE_URL = process.env.VITE_DIFY_API_BASE_URL || 'https://dify.234124123.xyz/v1';
 
@@ -5207,7 +5240,7 @@ app.get('/api/theme/list', (req, res) => {
 
 // ???????????????? (??????????????????????)
 async function deleteCustomThemeDifyDocument({ documentId, datasetId }) {
-  const DATASET_KEY = 'dataset-Jk5ehEEDT72wmXI5P68hcTlI';
+  const DATASET_KEY = process.env.DIFY_KB_API_KEY || '';
   const BASE_URL = process.env.VITE_DIFY_API_BASE_URL || 'https://dify.234124123.xyz/v1';
   console.log(`[Delete Theme] Deleting document ${documentId} from dataset ${datasetId}`);
   const delResponse = await fetch(`${BASE_URL}/datasets/${datasetId}/documents/${documentId}`, {
@@ -5450,7 +5483,7 @@ app.get('/api/dify/embed-session', async (req, res) => {
       .replace(/\/v1\/?$/, '');
   const appCode = process.env.DIFY_WEBAPP_CODE
     || process.env.VITE_DIFY_CHATBOT_TOKEN
-    || 'Gz2zXRlfsAr5jYgC';
+    || 'mQbTGLymwhozvfHr';
 
   try {
     const result = await resolveDifyEmbedSession({
@@ -6856,7 +6889,7 @@ app.post('/api/material/process-and-extract', async (req, res) => {
   // 异步执行材料上传与知识库写入流程
   setImmediate(async () => {
     // 创建 Dify 知识库文档，轮询索引状态，触发提纯工作流，写入生词本
-    const DATASET_KEY = 'dataset-Jk5ehEEDT72wmXI5P68hcTlI';
+    const DATASET_KEY = process.env.DIFY_KB_API_KEY || '';
     const WORKFLOW_KEY = process.env.DIFY_VIDEO_WORKFLOW_KEY || 'app-cArGQg7bAnePU0ts63FoHrAG';
     const BASE_URL = process.env.VITE_DIFY_API_BASE_URL || 'https://dify.234124123.xyz/v1';
 

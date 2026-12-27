@@ -8,7 +8,7 @@ import {
 import { getNextWeekPushPlan } from './reviewHelper';
 
 const DIFY_EMBED_TOKEN =
-  import.meta.env.VITE_DIFY_CHATBOT_TOKEN || 'Gz2zXRlfsAr5jYgC';
+  import.meta.env.VITE_DIFY_CHATBOT_TOKEN || 'mQbTGLymwhozvfHr';
 const DIFY_EMBED_BASE_URL =
   import.meta.env.VITE_DIFY_CHATBOT_BASE_URL || 'https://dify.234124123.xyz';
 const EMBED_MEMORY_PACK_QUERY = 'memory';
