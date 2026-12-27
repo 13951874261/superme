@@ -149,11 +149,14 @@ export async function fetchUserTheme(userId = getAppUserId()) {
 }
 
 export async function syncUserTheme(theme: string, userId = getAppUserId()) {
-  return request<{ success: boolean; userId: string; theme: string }>('/api/user/theme', {
+  invalidateDailyPackCache();
+  const res = await request<{ success: boolean; userId: string; theme: string }>('/api/user/theme', {
     method: 'PUT',
     body: JSON.stringify({ userId, theme }),
     timeoutMs: 20_000,
   });
+  invalidateDailyPackCache();
+  return res;
 }
 
 export async function fetchPregeneratedReadMaterial(theme: string, sceneType: string, sceneFramework: string) {
@@ -166,11 +169,32 @@ export async function fetchPregeneratedReadMaterial(theme: string, sceneType: st
 
 /** 合并同一稳定输入快照的并发 today 请求，避免进站双模块各打一次占满连接 */
 const todayInflight = new Map<string, Promise<DailyPackResponse>>();
+const TODAY_CACHE_TTL_MS = 8_000;
+const todayCache = new Map<string, { expiresAt: number; data: DailyPackResponse }>();
 
-export async function getTodayDailyPack(input?: Partial<DailyPackQueryInput>, userId = getAppUserId()) {
+export function invalidateDailyPackCache() {
+  todayCache.clear();
+}
+
+export async function getTodayDailyPack(
+  input?: Partial<DailyPackQueryInput>,
+  userId = getAppUserId(),
+  options?: { forceRefresh?: boolean },
+) {
   const uid = userId || 'default-user';
   const normalizedInput = normalizeDailyPackInput(input);
   const inflightKey = buildTodayInflightKey(uid, normalizedInput);
+  if (options?.forceRefresh) {
+    todayCache.delete(inflightKey);
+  } else {
+    const cached = todayCache.get(inflightKey);
+    if (cached) {
+      if (Date.now() < cached.expiresAt) {
+        return cached.data;
+      }
+      todayCache.delete(inflightKey);
+    }
+  }
   const existing = todayInflight.get(inflightKey);
   if (existing) return existing;
 
@@ -189,6 +213,14 @@ export async function getTodayDailyPack(input?: Partial<DailyPackQueryInput>, us
           }),
           timeoutMs: 5_000,
         });
+        if (result.status === 'ready' || result.status === 'missing') {
+          todayCache.set(inflightKey, {
+            expiresAt: Date.now() + TODAY_CACHE_TTL_MS,
+            data: result,
+          });
+        } else {
+          todayCache.delete(inflightKey);
+        }
         const durationMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
         recordL1Response('POST /api/daily-pack/today (Cache Read)', durationMs, true);
         return result;
@@ -222,7 +254,7 @@ async function pollTodayUntilSettled(
   let last: DailyPackResponse | null = null;
   while (Date.now() - started < timeoutMs) {
     try {
-      last = await getTodayDailyPack(input, userId);
+      last = await getTodayDailyPack(input, userId, { forceRefresh: true });
     } catch (err) {
       // 后台轮询允许短暂网络抖动，鉴权等实际错误仍立即上报。
       if (!/请求超时|唤醒服务暂时连不上/.test(friendlyDailyPackError(err))) throw err;
@@ -260,8 +292,9 @@ export async function regenerateDailyPack(
   input?: Partial<DailyPackQueryInput>,
   userId = getAppUserId(),
 ) {
+  invalidateDailyPackCache();
   const normalizedInput = normalizeDailyPackInput(input);
-  return request<DailyPackResponse>('/api/daily-pack/regenerate', {
+  const res = await request<DailyPackResponse>('/api/daily-pack/regenerate', {
     method: 'POST',
     body: JSON.stringify({
       userId,
@@ -272,6 +305,8 @@ export async function regenerateDailyPack(
     }),
     timeoutMs: 8_000,
   });
+  invalidateDailyPackCache();
+  return res;
 }
 
 function packSatisfiesNeed(pack: DailyPackResponse, need: 'wakeup' | 'flaw' | 'both') {

@@ -7,6 +7,7 @@ import {
   Check,
   Loader2,
   MessageCirclePlus,
+  Pencil,
   Send,
   Sparkles,
   Trash2,
@@ -84,6 +85,10 @@ export default function FreeOralConversation({ userId, active = true }: FreeOral
   const [category, setCategory] = useState<VocabCategory>('business');
   const [collecting, setCollecting] = useState(false);
   const [collectStates, setCollectStates] = useState<Record<string, CollectState>>({});
+  const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [renameError, setRenameError] = useState('');
+  const [renamingBusy, setRenamingBusy] = useState(false);
   const vocab = useVocabCollect({ notify: (message) => setStatus(message) });
 
   const selectedCount = useMemo(
@@ -386,6 +391,40 @@ export default function FreeOralConversation({ userId, active = true }: FreeOral
     }
   };
 
+  const startRename = (session: FreeOralSession) => {
+    setRenamingSessionId(session.id);
+    setRenameDraft(session.title);
+    setRenameError('');
+  };
+
+  const cancelRename = () => {
+    setRenamingSessionId(null);
+    setRenameDraft('');
+    setRenameError('');
+  };
+
+  const submitRename = async (session: FreeOralSession) => {
+    const trimmed = renameDraft.trim();
+    if (!trimmed) {
+      setRenameError('会话标题不能为空');
+      return;
+    }
+    if (trimmed === session.title) {
+      cancelRename();
+      return;
+    }
+    setRenamingBusy(true);
+    setRenameError('');
+    try {
+      await patchSession(session, { title: trimmed });
+      cancelRename();
+    } catch (reason) {
+      setRenameError(reason instanceof Error ? reason.message : '重命名失败');
+    } finally {
+      setRenamingBusy(false);
+    }
+  };
+
   const handleDelete = async (session: FreeOralSession, anchor: HTMLElement) => {
     if (!await showAnchoredConfirm({
       anchor,
@@ -420,14 +459,67 @@ export default function FreeOralConversation({ userId, active = true }: FreeOral
         <div className="flex gap-2 overflow-x-auto lg:block lg:max-h-[535px] lg:space-y-2 lg:overflow-y-auto">
           {sessions.map((session) => (
             <div key={session.id} className={`group flex min-w-52 items-center rounded-xl border p-1 transition lg:min-w-0 ${current?.id === session.id ? 'border-[var(--color-brand)] bg-white shadow-sm' : 'border-transparent hover:bg-white'}`}>
-              <button type="button" onClick={() => void openSession(session.id)} disabled={loading || sending} className="min-w-0 flex-1 px-2 py-2 text-left focus-visible:outline-none">
-                <span className="block truncate text-sm font-bold text-gray-800">{session.title}</span>
-                <span className="mt-1 block truncate text-[11px] text-gray-500">{session.lastMessage || session.focusTopic || '自由话题'}</span>
-                <span className="mt-1 block text-[10px] text-gray-400">{session.messageCount || 0} 条消息 · {formatSessionTime(session.lastMessageAt || session.updatedAt)}</span>
-              </button>
-              <button type="button" aria-label={`删除 ${session.title}`} onClick={(event) => void handleDelete(session, event.currentTarget)} disabled={loading || sending} className="rounded-lg p-2 text-gray-400 opacity-60 hover:bg-red-50 hover:text-red-600 group-hover:opacity-100 focus-visible:opacity-100">
-                <Trash2 className="h-4 w-4" />
-              </button>
+              {renamingSessionId === session.id ? (
+                <div className="min-w-0 flex-1 space-y-1.5 px-2 py-1.5">
+                  <input
+                    type="text"
+                    autoFocus
+                    maxLength={40}
+                    value={renameDraft}
+                    onChange={(event) => {
+                      setRenameDraft(event.target.value);
+                      if (renameError) setRenameError('');
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') {
+                        event.preventDefault();
+                        void submitRename(session);
+                      } else if (event.key === 'Escape') {
+                        event.preventDefault();
+                        cancelRename();
+                      }
+                    }}
+                    aria-label={`编辑会话标题 ${session.title}`}
+                    disabled={renamingBusy}
+                    className="w-full rounded-lg border border-gray-300 bg-white px-2 py-1 text-sm font-medium text-gray-800 outline-none focus:border-[var(--color-brand)] disabled:opacity-60"
+                  />
+                  {renameError && (
+                    <p role="alert" className="text-[11px] font-medium text-red-600">{renameError}</p>
+                  )}
+                  <div className="flex items-center justify-end gap-1.5">
+                    <button
+                      type="button"
+                      onClick={cancelRename}
+                      disabled={renamingBusy}
+                      className="rounded-md border border-gray-200 px-2 py-1 text-[11px] font-bold text-gray-500 hover:bg-gray-50 disabled:opacity-50"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void submitRename(session)}
+                      disabled={renamingBusy}
+                      className="rounded-md bg-[var(--color-brand)] px-2 py-1 text-[11px] font-bold text-white hover:brightness-95 disabled:opacity-50"
+                    >
+                      {renamingBusy ? '保存中…' : '保存'}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <button type="button" onClick={() => void openSession(session.id)} disabled={loading || sending} className="min-w-0 flex-1 px-2 py-2 text-left focus-visible:outline-none">
+                    <span className="block truncate text-sm font-bold text-gray-800">{session.title}</span>
+                    <span className="mt-1 block truncate text-[11px] text-gray-500">{session.lastMessage || session.focusTopic || '自由话题'}</span>
+                    <span className="mt-1 block text-[10px] text-gray-400">{session.messageCount || 0} 条消息 · {formatSessionTime(session.lastMessageAt || session.updatedAt)}</span>
+                  </button>
+                  <button type="button" aria-label={`重命名 ${session.title}`} onClick={() => startRename(session)} disabled={loading || sending} className="rounded-lg p-2 text-gray-400 opacity-60 hover:bg-gray-100 hover:text-gray-700 group-hover:opacity-100 focus-visible:opacity-100">
+                    <Pencil className="h-3.5 w-3.5" />
+                  </button>
+                  <button type="button" aria-label={`删除 ${session.title}`} onClick={(event) => void handleDelete(session, event.currentTarget)} disabled={loading || sending} className="rounded-lg p-2 text-gray-400 opacity-60 hover:bg-red-50 hover:text-red-600 group-hover:opacity-100 focus-visible:opacity-100">
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                </>
+              )}
             </div>
           ))}
         </div>

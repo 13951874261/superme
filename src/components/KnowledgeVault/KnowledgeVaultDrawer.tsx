@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import { X, Plus, Trash2, Save, Edit2, Download, FileText, RefreshCw } from "lucide-react";
 import { useKnowledgeVault, type KnowledgeSyncFields, type KnowledgeTraceView } from "./useKnowledgeVault";
 import type { KnowledgeModule } from "../../types/knowledge";
@@ -290,6 +290,11 @@ export default function KnowledgeVaultDrawer({ isOpen, onClose }: KnowledgeVault
   const [editMeaning, setEditMeaning] = useState("");
   const [editExample, setEditExample] = useState("");
 
+  const wordInputRef = useRef<HTMLInputElement>(null);
+  const theoryTitleInputRef = useRef<HTMLInputElement>(null);
+  const writeTitleInputRef = useRef<HTMLInputElement>(null);
+  const aestheticTitleInputRef = useRef<HTMLInputElement>(null);
+
   const handleError = (msg: string) => {
     setError(msg);
     setTimeout(() => setError(null), 3000);
@@ -300,19 +305,35 @@ export default function KnowledgeVaultDrawer({ isOpen, onClose }: KnowledgeVault
     setError(null);
     try {
       if (activeTab === "english") {
-        if (!word.trim()) return;
+        if (!word.trim()) {
+          handleError("请先填写单词或句子");
+          wordInputRef.current?.focus();
+          return;
+        }
         await addEnglishNote({ word: word.trim(), meaning, example, source: "手动新增" });
         setWord(""); setMeaning(""); setExample("");
       } else if (activeTab === "theory") {
-        if (!theoryTitle.trim()) return;
+        if (!theoryTitle.trim()) {
+          handleError("请先填写理论标题");
+          theoryTitleInputRef.current?.focus();
+          return;
+        }
         await addTheoryFrame({ title: theoryTitle.trim(), category: theoryCat, summary: theorySummary, source: "手动新增" });
         setTheoryTitle(""); setTheorySummary("");
       } else if (activeTab === "writing") {
-        if (!writeTitle.trim()) return;
+        if (!writeTitle.trim()) {
+          handleError("请先填写技巧标题");
+          writeTitleInputRef.current?.focus();
+          return;
+        }
         await addWritingSkill({ title: writeTitle.trim(), category: writeCat || "通用", content: writeContent, source: "手动新增" });
         setWriteTitle(""); setWriteCat(""); setWriteContent("");
       } else if (activeTab === "aesthetic") {
-        if (!aestheticTitle.trim()) return;
+        if (!aestheticTitle.trim()) {
+          handleError("请先填写审美要点标题");
+          aestheticTitleInputRef.current?.focus();
+          return;
+        }
         await addAestheticTip({ title: aestheticTitle.trim(), category: aestheticCat || "社交", content: aestheticContent, source: "手动新增" });
         setAestheticTitle(""); setAestheticCat(""); setAestheticContent("");
       }
@@ -626,7 +647,7 @@ export default function KnowledgeVaultDrawer({ isOpen, onClose }: KnowledgeVault
 
             {activeTab === "english" && (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                <input type="text" placeholder="单词 / 句子" value={word} onChange={e => setWord(e.target.value)}
+                <input ref={wordInputRef} type="text" placeholder="单词 / 句子" value={word} onChange={e => setWord(e.target.value)}
                   className="bg-zinc-800 border border-zinc-700 text-xs px-3 py-2 rounded-lg outline-none focus:border-[#FF5722]" />
                 <input type="text" placeholder="释义" value={meaning} onChange={e => setMeaning(e.target.value)}
                   className="bg-zinc-800 border border-zinc-700 text-xs px-3 py-2 rounded-lg outline-none focus:border-[#FF5722]" />
@@ -636,7 +657,7 @@ export default function KnowledgeVaultDrawer({ isOpen, onClose }: KnowledgeVault
             )}
             {activeTab === "theory" && (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                <input type="text" placeholder="理论标题" value={theoryTitle} onChange={e => setTheoryTitle(e.target.value)}
+                <input ref={theoryTitleInputRef} type="text" placeholder="理论标题" value={theoryTitle} onChange={e => setTheoryTitle(e.target.value)}
                   className="bg-zinc-800 border border-zinc-700 text-xs px-3 py-2 rounded-lg outline-none focus:border-[#FF5722]" />
                 <select value={theoryCat} onChange={e => setTheoryCat(e.target.value as any)}
                   className="bg-zinc-800 border border-zinc-700 text-xs px-3 py-2 rounded-lg outline-none focus:border-[#FF5722]">
@@ -650,7 +671,7 @@ export default function KnowledgeVaultDrawer({ isOpen, onClose }: KnowledgeVault
             )}
             {activeTab === "writing" && (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                <input type="text" placeholder="技巧标题" value={writeTitle} onChange={e => setWriteTitle(e.target.value)}
+                <input ref={writeTitleInputRef} type="text" placeholder="技巧标题" value={writeTitle} onChange={e => setWriteTitle(e.target.value)}
                   className="bg-zinc-800 border border-zinc-700 text-xs px-3 py-2 rounded-lg outline-none focus:border-[#FF5722]" />
                 <input type="text" placeholder="类别标签" value={writeCat} onChange={e => setWriteCat(e.target.value)}
                   className="bg-zinc-800 border border-zinc-700 text-xs px-3 py-2 rounded-lg outline-none focus:border-[#FF5722]" />
@@ -660,7 +681,7 @@ export default function KnowledgeVaultDrawer({ isOpen, onClose }: KnowledgeVault
             )}
             {activeTab === "aesthetic" && (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                <input type="text" placeholder="审美要点标题" value={aestheticTitle} onChange={e => setAestheticTitle(e.target.value)}
+                <input ref={aestheticTitleInputRef} type="text" placeholder="审美要点标题" value={aestheticTitle} onChange={e => setAestheticTitle(e.target.value)}
                   className="bg-zinc-800 border border-zinc-700 text-xs px-3 py-2 rounded-lg outline-none focus:border-[#FF5722]" />
                 <input type="text" placeholder="类别标签" value={aestheticCat} onChange={e => setAestheticCat(e.target.value)}
                   className="bg-zinc-800 border border-zinc-700 text-xs px-3 py-2 rounded-lg outline-none focus:border-[#FF5722]" />
@@ -727,7 +748,7 @@ export default function KnowledgeVaultDrawer({ isOpen, onClose }: KnowledgeVault
                         </div>
                       </div>
                       <p className="text-xs text-zinc-300 mt-2">{n.meaning}</p>
-                      {n.example && <p className="text-[11px] text-zinc-400 italic mt-1.5 border-l-2 border-zinc-700 pl-2">""{n.example}""</p>}
+                      {n.example && <p className="text-[11px] text-zinc-400 italic mt-1.5 border-l-2 border-zinc-700 pl-2">“{n.example}”</p>}
                       <KnowledgeSyncPanel key={`${n.id}-${n.syncStatus}-${(n.moduleTargets || []).join(",")}`} item={n} onSync={handleConfirmSync} onRetryRefine={handleRetryRefine} />
                     </>
                   )}

@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import gsap from 'gsap';
 import { useGSAP } from '@gsap/react';
@@ -35,9 +35,20 @@ export default function LoginPage({ onUnlock }: LoginPageProps) {
   const [errorMsg, setErrorMsg] = useState('');
   const [errorField, setErrorField] = useState<'account' | 'token' | 'form' | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [showSlowHint, setShowSlowHint] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const submitLockRef = useRef(false);
+  const slowHintTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (slowHintTimerRef.current !== null) {
+        window.clearTimeout(slowHintTimerRef.current);
+        slowHintTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useGSAP(
     () => {
@@ -133,8 +144,15 @@ export default function LoginPage({ onUnlock }: LoginPageProps) {
 
     submitLockRef.current = true;
     setIsSubmitting(true);
+    setShowSlowHint(false);
     setErrorField(null);
     setErrorMsg('');
+    if (slowHintTimerRef.current !== null) {
+      window.clearTimeout(slowHintTimerRef.current);
+    }
+    slowHintTimerRef.current = window.setTimeout(() => {
+      setShowSlowHint(true);
+    }, 3000);
     try {
       const result = await login(trimmed, inviteToken);
       if (!result.success) {
@@ -156,6 +174,11 @@ export default function LoginPage({ onUnlock }: LoginPageProps) {
       setErrorMsg('暂时无法验证，请稍后重试');
       inputRef.current?.focus();
     } finally {
+      if (slowHintTimerRef.current !== null) {
+        window.clearTimeout(slowHintTimerRef.current);
+        slowHintTimerRef.current = null;
+      }
+      setShowSlowHint(false);
       submitLockRef.current = false;
       setIsSubmitting(false);
     }
@@ -314,12 +337,14 @@ export default function LoginPage({ onUnlock }: LoginPageProps) {
             </div>
 
             <div id="invited-account-error" role="status" aria-live="polite" className="min-h-[20px]">
-              {errorMsg && (
+              {errorMsg ? (
                 <span className="flex items-center gap-1.5 text-danger text-xs font-medium">
                   <ShieldAlert aria-hidden="true" className="w-3.5 h-3.5 shrink-0" />
                   {errorMsg}
                 </span>
-              )}
+              ) : isSubmitting && showSlowHint ? (
+                <span className="text-xs text-ink-muted">正在连接验证，请稍候…</span>
+              ) : null}
             </div>
 
             <button

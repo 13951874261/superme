@@ -90,7 +90,7 @@ export default function CustomCardModal({ onClose, onSuccess, initialText = '', 
     setExamples(examples.filter((_, i) => i !== index));
   };
 
-  // 失去焦点或点击智能预填时触发 Dify 释义补全
+  // 点击智能预填时触发 Dify 释义补全
   const triggerAutoPrefill = async () => {
     if (!word.trim() || isPreFilling) return;
     setIsPreFilling(true);
@@ -99,20 +99,29 @@ export default function CustomCardModal({ onClose, onSuccess, initialText = '', 
     try {
       const theme = category === 'business' ? '政商务沟通' : '全场景日常沟通';
       const enriched = await runWordEnrichment(word.trim(), theme);
-      if (enriched) {
-        setPartOfSpeech(enriched.partOfSpeech || 'noun');
-        setPhonetic(enriched.phonetic || '');
-        setMeaning(enriched.meaning || '');
-        setDefinitionEn(enriched.definitionEn || '');
-        setBusinessNote(enriched.businessNote || '');
-        if (enriched.examples && enriched.examples.length > 0) {
-          setExamples(enriched.examples.filter(e => e.trim().length > 0));
-        }
-        playSuccess();
+      const hasContent = Boolean(
+        enriched &&
+        (enriched.meaning?.trim() ||
+          enriched.definitionEn?.trim() ||
+          enriched.businessNote?.trim() ||
+          enriched.phonetic?.trim() ||
+          (enriched.examples && enriched.examples.some((e) => e.trim().length > 0)))
+      );
+      if (!enriched || !hasContent) {
+        setErrorMsg('AI 预填暂不可用，您可以手动填写剩余内容');
+        return;
       }
-    } catch (err: any) {
-      console.error('预填失败:', err);
-      setErrorMsg('AI 预填释义失败，您可以手动填写剩余内容');
+      setPartOfSpeech(enriched.partOfSpeech || 'noun');
+      setPhonetic(enriched.phonetic || '');
+      setMeaning(enriched.meaning || '');
+      setDefinitionEn(enriched.definitionEn || '');
+      setBusinessNote(enriched.businessNote || '');
+      if (enriched.examples && enriched.examples.length > 0) {
+        setExamples(enriched.examples.filter(e => e.trim().length > 0));
+      }
+      playSuccess();
+    } catch {
+      setErrorMsg('AI 预填暂不可用，您可以手动填写剩余内容');
     } finally {
       setIsPreFilling(false);
     }
@@ -381,7 +390,6 @@ export default function CustomCardModal({ onClose, onSuccess, initialText = '', 
                       required
                       value={word}
                       onChange={(e) => setWord(e.target.value)}
-                      onBlur={triggerAutoPrefill}
                       placeholder="e.g. synergize"
                       className="flex-1 bg-gray-50 border-2 border-transparent focus:border-[#FF5722]/30 rounded-xl px-4 py-2.5 text-sm text-[#202124] outline-none transition"
                     />

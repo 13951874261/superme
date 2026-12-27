@@ -20,8 +20,8 @@ export default function ChatModule() {
       
       <div className="space-y-3 mb-6 relative z-10">
         <div className="flex items-center text-[11px] text-gray-500">
-           <div className="w-1.5 h-1.5 bg-green-500 rounded-full mr-2 animate-pulse"></div>
-           多模型 (Claude Sonnet 4.6 等) 已连接就绪
+           <div className="w-1.5 h-1.5 bg-gray-300 rounded-full mr-2"></div>
+           多模型对话服务（点击按需连接）
         </div>
         <div className="flex items-center text-[11px] text-gray-500">
            <ShieldCheck className="w-3.5 h-3.5 text-blue-500 mr-1.5" />

@@ -15,6 +15,9 @@ import { CAREER_CHANGED_EVENT, readCareerPath } from '../utils/careerProgression
 import { saveCareerPathForAccount } from '../utils/profileHelper';
 import { THEME_CHANGED_EVENT, readCurrentTheme } from '../utils/currentTheme';
 import { fetchUserTheme } from '../services/dailyPackAPI';
+import { getAppUserId } from '../utils/profileHelper';
+import { fetchHabitsForMonth, saveHabitsForDate, type HabitState } from '../services/habitsAPI';
+import { showWarning } from './Toast';
 
 type CalendarDaySlot = {
   day: number;
@@ -73,15 +76,65 @@ function getDateStr(viewYear: number, viewMonth: number, day: number, monthOffse
   return `${y}.${pad(m + 1)}.${pad(day)}`;
 }
 
-function readHabitsCount(dateStr: string): number {
-  const saved = localStorage.getItem(`superme_habits_${dateStr}`);
-  if (!saved) return 0;
+const EMPTY_HABITS: HabitState = {
+  sleep: false,
+  diet: false,
+  exercise: false,
+  goodDeed: false,
+};
+
+function getHabitsStorageKey(dateStr: string, userId = getAppUserId()): string | null {
+  const uid = String(userId || '').trim();
+  if (!uid) return null;
+  return `superme_habits_${uid}_${dateStr}`;
+}
+
+function normalizeHabits(raw: unknown): HabitState {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  return {
+    sleep: Boolean(obj.sleep),
+    diet: Boolean(obj.diet),
+    exercise: Boolean(obj.exercise),
+    goodDeed: Boolean(obj.goodDeed),
+  };
+}
+
+function readCachedHabits(dateStr: string, userId = getAppUserId()): HabitState | null {
+  const key = getHabitsStorageKey(dateStr, userId);
+  if (!key) return null;
   try {
-    const parsed = JSON.parse(saved);
-    return Object.values(parsed).filter(Boolean).length;
+    const saved = localStorage.getItem(key);
+    if (!saved) return null;
+    return normalizeHabits(JSON.parse(saved));
   } catch {
-    return 0;
+    return null;
   }
+}
+
+function writeCachedHabits(dateStr: string, state: HabitState, userId = getAppUserId()): void {
+  const key = getHabitsStorageKey(dateStr, userId);
+  if (!key) return;
+  try {
+    localStorage.setItem(key, JSON.stringify(state));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function removeCachedHabits(dateStr: string, userId = getAppUserId()): void {
+  const key = getHabitsStorageKey(dateStr, userId);
+  if (!key) return;
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function readHabitsCount(dateStr: string, userId = getAppUserId()): number {
+  const cached = readCachedHabits(dateStr, userId);
+  if (!cached) return 0;
+  return Object.values(cached).filter(Boolean).length;
 }
 
 interface SidebarProps {
@@ -150,33 +203,99 @@ function SidebarComponent({
   const [isHabitOpen, setIsHabitOpen] = useState(true);
   const [isCareerOpen, setIsCareerOpen] = useState(true);
 
-  // 习惯持久化状态（绑定 selectedDate 进行数据隔离）
-  const [habits, setHabits] = useState(() => {
-    const saved = localStorage.getItem(`superme_habits_${selectedDate}`);
-    return saved ? JSON.parse(saved) : {
-      sleep: false,
-      diet: false,
-      exercise: false,
-      goodDeed: false
-    };
-  });
+  // 习惯持久化状态（按账号隔离缓存 + 服务端按月同步）
+  const [accountId, setAccountId] = useState(() => getAppUserId());
+  const [monthHabits, setMonthHabits] = useState<Record<string, HabitState>>({});
+  const [habits, setHabits] = useState<HabitState>(
+    () => readCachedHabits(selectedDate, getAppUserId()) || EMPTY_HABITS
+  );
+  const viewMonthKey = `${viewYear}.${String(viewMonth + 1).padStart(2, '0')}`;
 
-  // 当日期 selectedDate 切换时，重新加载对应的隔离习惯数据
   useEffect(() => {
-    const saved = localStorage.getItem(`superme_habits_${selectedDate}`);
-    setHabits(saved ? JSON.parse(saved) : {
-      sleep: false,
-      diet: false,
-      exercise: false,
-      goodDeed: false
-    });
+    const handleUserIdChanged = () => {
+      const nextUserId = getAppUserId();
+      setAccountId(nextUserId);
+      setMonthHabits({});
+      setHabits(readCachedHabits(selectedDate, nextUserId) || EMPTY_HABITS);
+    };
+    window.addEventListener('global-user-id-changed', handleUserIdChanged);
+    return () => window.removeEventListener('global-user-id-changed', handleUserIdChanged);
   }, [selectedDate]);
 
+  // 挂载、切换月份或切换账号时从服务端拉取当月习惯记录
+  useEffect(() => {
+    if (!accountId) {
+      setMonthHabits({});
+      return;
+    }
+    let cancelled = false;
+    void fetchHabitsForMonth(viewMonthKey)
+      .then((items) => {
+        if (cancelled) return;
+        setMonthHabits(items);
+        for (const [dateStr, state] of Object.entries(items)) {
+          writeCachedHabits(dateStr, state, accountId);
+        }
+        if (selectedDate.startsWith(`${viewMonthKey}.`)) {
+          setHabits(items[selectedDate] || EMPTY_HABITS);
+        }
+      })
+      .catch(() => {
+        // 加载期间/离线时保留按账号隔离的本地缓存兜底
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [accountId, viewMonthKey]);
+
+  // 当日期 selectedDate 或账号变化时，优先使用服务端月度数据，其次回退按账号隔离的本地缓存
+  useEffect(() => {
+    if (Object.prototype.hasOwnProperty.call(monthHabits, selectedDate)) {
+      setHabits(monthHabits[selectedDate]);
+      return;
+    }
+    setHabits(readCachedHabits(selectedDate, accountId) || EMPTY_HABITS);
+  }, [selectedDate, accountId, monthHabits]);
+
   const handleHabitChange = (key: string) => {
-    const updated = { ...habits, [key]: !habits[key as keyof typeof habits] };
+    const habitKey = key as keyof HabitState;
+    const targetDate = selectedDate;
+    const targetAccount = accountId;
+    const previousCache = readCachedHabits(targetDate, targetAccount);
+    const hadPreviousMonthEntry = Object.prototype.hasOwnProperty.call(monthHabits, targetDate);
+    const previousMonthEntry = monthHabits[targetDate];
+    const updated: HabitState = { ...habits, [habitKey]: !habits[habitKey] };
+
     setHabits(updated);
-    localStorage.setItem(`superme_habits_${selectedDate}`, JSON.stringify(updated));
+    setMonthHabits((prev) => ({ ...prev, [targetDate]: updated }));
+    writeCachedHabits(targetDate, updated, targetAccount);
     playClick(); // 点击水滴声
+
+    void saveHabitsForDate(targetDate, updated)
+      .then((saved) => {
+        if (getAppUserId() !== targetAccount) return;
+        writeCachedHabits(targetDate, saved, targetAccount);
+        setMonthHabits((prev) => ({ ...prev, [targetDate]: saved }));
+      })
+      .catch(() => {
+        if (previousCache) {
+          writeCachedHabits(targetDate, previousCache, targetAccount);
+        } else {
+          removeCachedHabits(targetDate, targetAccount);
+        }
+        if (getAppUserId() === targetAccount) {
+          setMonthHabits((prev) => {
+            const next = { ...prev };
+            if (hadPreviousMonthEntry && previousMonthEntry) {
+              next[targetDate] = previousMonthEntry;
+            } else {
+              delete next[targetDate];
+            }
+            return next;
+          });
+        }
+        showWarning('习惯打卡保存失败，已恢复原状态，请稍后重试');
+      });
   };
 
   // 职业路径数据持久化
@@ -227,11 +346,15 @@ function SidebarComponent({
     const cache: Record<string, number> = {};
     for (const slot of calendarDays) {
       const dateStr = getDateStr(viewYear, viewMonth, slot.day, slot.monthOffset);
-      cache[dateStr] = readHabitsCount(dateStr);
+      if (Object.prototype.hasOwnProperty.call(monthHabits, dateStr)) {
+        cache[dateStr] = Object.values(monthHabits[dateStr]).filter(Boolean).length;
+      } else {
+        cache[dateStr] = readHabitsCount(dateStr, accountId);
+      }
     }
     cache[selectedDate] = Object.values(habits).filter(Boolean).length;
     return cache;
-  }, [calendarDays, viewYear, viewMonth, selectedDate, habits]);
+  }, [calendarDays, viewYear, viewMonth, selectedDate, habits, monthHabits, accountId]);
 
   const handlePrevMonth = () => {
     playPageTurn();

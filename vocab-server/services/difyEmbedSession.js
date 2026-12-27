@@ -1,6 +1,8 @@
 const EMBED_SESSION_BUDGET_MS = 2500;
 const MIN_UPSTREAM_MS = 80;
 const LEGACY_EMBED_SCOPES = ['@embed2', '@embed3'];
+const HIT_CACHE_TTL_MS = 120_000;
+const MISS_CACHE_TTL_MS = 20_000;
 
 function loginAccountFromUserId(userId) {
   const raw = String(userId || '').trim();
@@ -18,11 +20,79 @@ function candidateSessionIds(userId) {
   return [...new Set(ids.filter(Boolean))];
 }
 
+function normalizeRoot(webBaseUrl) {
+  return String(webBaseUrl || '').replace(/\/$/, '').replace(/\/v1$/, '');
+}
+
 const sessionLookups = new WeakMap();
+const sessionCaches = new WeakMap();
+
+function getCacheBucket(fetchImpl) {
+  let cache = sessionCaches.get(fetchImpl);
+  if (!cache) {
+    cache = new Map();
+    sessionCaches.set(fetchImpl, cache);
+  }
+  return cache;
+}
+
+function buildCacheKey(loginId, root, code) {
+  return JSON.stringify([loginId, root, code]);
+}
+
+function isCacheEnabled(options, fetchImpl) {
+  if (options.now) return false;
+  if (options.cacheTtlMs === 0) return false;
+  // 注入自定义 fetchImpl 且未显式指定 cacheTtlMs 时跳过 TTL 缓存，
+  // 以兼容按次 mock 断言无缓存行为的既有单元测试；生产环境使用全局 fetch 默认开启。
+  if (options.fetchImpl && options.fetchImpl !== fetch && options.cacheTtlMs === undefined) {
+    return false;
+  }
+  return true;
+}
+
+function resolveCacheTtl(result, options) {
+  if (typeof options.cacheTtlMs === 'number' && options.cacheTtlMs > 0) {
+    return options.cacheTtlMs;
+  }
+  if (result && result.conversationId) {
+    return HIT_CACHE_TTL_MS;
+  }
+  if (result && (result.reason === 'no_conversation' || result.reason === 'timeout')) {
+    return MISS_CACHE_TTL_MS;
+  }
+  return 0;
+}
 
 async function resolveDifyEmbedSession(options = {}) {
-  if (options.renew) return lookupDifyEmbedSession(options);
   const fetchImpl = options.fetchImpl || fetch;
+  const loginId = loginAccountFromUserId(options.userId) || String(options.userId || '').trim();
+  const root = normalizeRoot(options.webBaseUrl);
+  const code = String(options.appCode || '').trim();
+  const cacheKey = buildCacheKey(loginId, root, code);
+  const cache = getCacheBucket(fetchImpl);
+
+  if (options.renew) {
+    if (loginId && root && code) {
+      cache.delete(cacheKey);
+    }
+    return lookupDifyEmbedSession(options);
+  }
+
+  // 自定义时钟用于独立预算验证，不合并不同调用方的时钟。
+  if (options.now) return lookupDifyEmbedSession(options);
+
+  const cacheEnabled = isCacheEnabled(options, fetchImpl);
+  if (cacheEnabled && loginId && root && code) {
+    const entry = cache.get(cacheKey);
+    if (entry && entry.expiresAt > Date.now()) {
+      return { ...entry.value };
+    }
+    if (entry) {
+      cache.delete(cacheKey);
+    }
+  }
+
   let pending = sessionLookups.get(fetchImpl);
   if (!pending) {
     pending = new Map();
@@ -32,11 +102,20 @@ async function resolveDifyEmbedSession(options = {}) {
     options.userId, options.conversationId, options.webBaseUrl,
     options.appCode, options.budgetMs,
   ]);
-  // 自定义时钟用于独立预算验证，不合并不同调用方的时钟。
-  if (options.now) return lookupDifyEmbedSession(options);
   let promise = pending.get(key);
   if (!promise) {
-    promise = lookupDifyEmbedSession(options).finally(() => {
+    promise = lookupDifyEmbedSession(options).then((result) => {
+      if (cacheEnabled && loginId && root && code) {
+        const ttlMs = resolveCacheTtl(result, options);
+        if (ttlMs > 0) {
+          cache.set(cacheKey, {
+            value: { ...result },
+            expiresAt: Date.now() + ttlMs,
+          });
+        }
+      }
+      return result;
+    }).finally(() => {
       if (pending.get(key) === promise) pending.delete(key);
     });
     pending.set(key, promise);

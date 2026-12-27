@@ -26,6 +26,15 @@ const {
 } = require('./services/cambridgeDictionary');
 const { resolveDifyEmbedSession } = require('./services/difyEmbedSession');
 const {
+  initHabitsTable,
+  isValidHabitDate,
+  isValidHabitMonth,
+  getHabitsByDate,
+  getHabitsByMonth,
+  upsertHabits,
+} = require('./services/habitsService');
+const { createRequestLoggerMiddleware } = require('./services/requestLogger');
+const {
   dedupeProfileLocal,
   compressProfileLocal,
   parseProfileDedupeXml,
@@ -154,6 +163,7 @@ if (!fs.existsSync(tacticsMediaDir)) {
 }
 app.use(bodyParser.urlencoded({ extended: true, limit: '100mb' }));
 
+app.use(createRequestLoggerMiddleware());
 app.get('/api/vocab/health', (_req, res) => {
   res.json({ success: true, ok: true, service: 'vocab-server' });
 });
@@ -192,6 +202,7 @@ if (process.env.NODE_ENV !== 'test') {
   _loopTimer.unref?.();
 }
 initFreeOralTables(db);
+initHabitsTable(db);
 
 // ????????vocabulary ???
 db.prepare(`
@@ -4889,6 +4900,90 @@ app.get('/api/training/session-by-date', (req, res) => {
   }
 });
 
+// 删除指定日期的训练 Session（严格按当前登录用户隔离）
+app.delete('/api/training/session', (req, res) => {
+  try {
+    const rawDate = typeof req.query?.trainingDate === 'string' && req.query.trainingDate.trim()
+      ? req.query.trainingDate.trim()
+      : (typeof req.body?.trainingDate === 'string' ? req.body.trainingDate.trim() : '');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
+      return res.status(400).json({ success: false, error: 'trainingDate 格式须为 YYYY-MM-DD' });
+    }
+    const userId = req.auth?.userId;
+    if (!userId) {
+      return res.status(401).json({ success: false, error: '未登录' });
+    }
+    const deleteSessionTx = db.transaction((targetDate, targetUserId) => {
+      const session = db.prepare(
+        'SELECT id FROM training_sessions WHERE training_date = ? AND user_id = ?'
+      ).get(targetDate, targetUserId);
+      if (!session) return { changes: 0 };
+      db.prepare(
+        'DELETE FROM training_attempts WHERE session_id = ? AND user_id = ?'
+      ).run(session.id, targetUserId);
+      return db.prepare(
+        'DELETE FROM training_sessions WHERE id = ? AND user_id = ?'
+      ).run(session.id, targetUserId);
+    });
+    const result = deleteSessionTx(rawDate, userId);
+    return res.json({ success: true, trainingDate: rawDate, deleted: result.changes > 0 });
+  } catch (error) {
+    console.error('[training/session] delete failed:', error?.message || error);
+    return res.status(500).json({ success: false, error: 'Database error on delete session' });
+  }
+});
+
+// 每日习惯打卡查询（按登录用户严格隔离）
+app.get('/api/habits', (req, res) => {
+  try {
+    const userId = req.auth?.userId;
+    if (!userId) {
+      return res.status(401).json({ success: false, error: '未登录' });
+    }
+    const dateParam = typeof req.query?.date === 'string' ? req.query.date.trim() : undefined;
+    const monthParam = typeof req.query?.month === 'string' ? req.query.month.trim() : undefined;
+    if (dateParam !== undefined) {
+      if (!isValidHabitDate(dateParam)) {
+        return res.status(400).json({ success: false, error: 'date 格式须为 YYYY.MM.DD' });
+      }
+      return res.json({ success: true, date: dateParam, habits: getHabitsByDate(db, userId, dateParam) });
+    }
+    if (monthParam !== undefined) {
+      if (!isValidHabitMonth(monthParam)) {
+        return res.status(400).json({ success: false, error: 'month 格式须为 YYYY.MM' });
+      }
+      return res.json({ success: true, month: monthParam, items: getHabitsByMonth(db, userId, monthParam) });
+    }
+    return res.status(400).json({ success: false, error: '请提供 date (YYYY.MM.DD) 或 month (YYYY.MM) 参数' });
+  } catch (error) {
+    console.error('[habits] GET failed:', error?.message || error);
+    return res.status(error.statusCode || 500).json({ success: false, error: error.message || 'Database error on get habits' });
+  }
+});
+
+// 每日习惯打卡保存（按登录用户严格隔离）
+app.put('/api/habits', (req, res) => {
+  try {
+    const userId = req.auth?.userId;
+    if (!userId) {
+      return res.status(401).json({ success: false, error: '未登录' });
+    }
+    const date = typeof req.body?.date === 'string' ? req.body.date.trim() : '';
+    if (!isValidHabitDate(date)) {
+      return res.status(400).json({ success: false, error: 'date 格式须为 YYYY.MM.DD' });
+    }
+    const habits = req.body?.habits;
+    if (!habits || typeof habits !== 'object' || Array.isArray(habits)) {
+      return res.status(400).json({ success: false, error: 'habits 必须为对象' });
+    }
+    const saved = upsertHabits(db, userId, date, habits);
+    return res.json({ success: true, date, habits: saved });
+  } catch (error) {
+    console.error('[habits] PUT failed:', error?.message || error);
+    return res.status(error.statusCode || 500).json({ success: false, error: error.message || 'Database error on save habits' });
+  }
+});
+
 // ??????? Attempt
 app.post('/api/training/attempt', (req, res) => {
   try {
@@ -9037,8 +9132,13 @@ const handleGetTodayDailyPack = (req, res) => {
       if (row) break;
     }
 
-    if (row && row.status === 'ready') {
+    const hasWakeupJson = Boolean(
+      row && row.wakeup_json && String(row.wakeup_json).trim() && String(row.wakeup_json).trim() !== 'null'
+    );
+    if (row && row.status === 'ready' && hasWakeupJson) {
       console.log(`[每日唤醒] 成功命中学员专属晨间预生成训练包 (用户: ${rawUserId}, 主题: ${currentTheme})`);
+    } else if (row && row.status === 'ready') {
+      console.log(`[每日唤醒] 今日训练包仅破绽词汇就绪，wakeup 未生成 (用户: ${rawUserId}, 主题: ${currentTheme})`);
     } else {
       console.log(`[每日唤醒] 今日训练包当前状态为 ${row ? row.status : '未生成'} (用户: ${rawUserId})`);
     }
