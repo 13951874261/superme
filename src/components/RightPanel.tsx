@@ -204,44 +204,57 @@ function RightPanelComponent({ isOpen, onClose, activeTab, setActiveTab, wordDat
         aria-hidden={!isOpen}
       >
 
-          {/* 头部 Tab 区域 */}
-          <div className={`flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 border-b border-zinc-200 ${bgEnabled ? 'bg-white/60' : 'bg-white'} px-4 py-3 shrink-0 transition-colors duration-300 min-w-0`}>
-            <div className="flex items-center gap-1 min-w-0 flex-1">
+          {/* 头部 Tab 区域（双层结构：避免 400px 面板内 Tab 与工具按钮重叠） */}
+          <div className={`border-b border-zinc-200 ${bgEnabled ? 'bg-white/60' : 'bg-white'} shrink-0 transition-colors duration-300 min-w-0`}>
+            <div className="flex items-center justify-between gap-2 px-4 py-2.5 min-w-0">
+              <div className="flex items-center gap-1 min-w-0">
+                <button
+                  onClick={() => handleTabChange('assistant')}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-black uppercase tracking-wider transition cursor-pointer shrink-0 ${
+                    activeTab === 'assistant'
+                      ? 'bg-[#202124] text-white'
+                      : 'text-gray-400 hover:text-gray-700 hover:bg-gray-100'
+                  }`}
+                >
+                  <BrainCircuit className="w-3.5 h-3.5" />
+                  全局 AI 助手
+                </button>
+                <button
+                  onClick={() => handleTabChange('context')}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-black uppercase tracking-wider transition cursor-pointer shrink-0 ${
+                    activeTab === 'context'
+                      ? 'bg-[#202124] text-white'
+                      : 'text-gray-400 hover:text-gray-700 hover:bg-gray-100'
+                  }`}
+                >
+                  <Globe className="w-3.5 h-3.5" />
+                  词义解析
+                </button>
+              </div>
+
               <button
-                onClick={() => handleTabChange('assistant')}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-black uppercase tracking-wider transition cursor-pointer shrink-0 ${
-                  activeTab === 'assistant'
-                    ? 'bg-[#202124] text-white'
-                    : 'text-gray-400 hover:text-gray-700 hover:bg-gray-100'
-                }`}
+                onClick={() => {
+                  playClick();
+                  onClose();
+                }}
+                className="p-1 rounded-full text-gray-400 hover:bg-gray-100 hover:text-[#FF5722] transition cursor-pointer shrink-0"
+                title="收起分析舱"
               >
-                <BrainCircuit className="w-3.5 h-3.5" />
-                全局 AI 助手
-              </button>
-              <button
-                onClick={() => handleTabChange('context')}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-black uppercase tracking-wider transition cursor-pointer shrink-0 ${
-                  activeTab === 'context'
-                    ? 'bg-[#202124] text-white'
-                    : 'text-gray-400 hover:text-gray-700 hover:bg-gray-100'
-                }`}
-              >
-                <Globe className="w-3.5 h-3.5" />
-                词义解析
+                <X className="w-5 h-5" />
               </button>
             </div>
 
-            <div className="flex items-center gap-1.5 shrink-0">
-              <div className="relative flex items-center max-w-[120px]">
+            <div className="flex items-center justify-between gap-2 px-4 py-2 border-t border-zinc-100 bg-zinc-50/60 min-w-0">
+              <div className="relative flex items-center min-w-0 max-w-[160px]">
                 <button
                   ref={profileButtonRef}
                   onClick={() => setShowProfileMenu(!showProfileMenu)}
                   aria-expanded={showProfileMenu}
                   aria-haspopup="dialog"
                   title={profile ? `画像: ${profile}` : '画像: 默认'}
-                  className="h-8 max-w-full px-3 rounded-full border border-gray-150 bg-white/70 backdrop-blur-md shadow-sm hover:shadow-md transition-all flex items-center gap-1.5 text-[10px] font-black uppercase tracking-wider text-gray-650 cursor-pointer min-w-0"
+                  className="h-7 max-w-full px-2.5 rounded-full border border-gray-150 bg-white/80 backdrop-blur-md shadow-sm hover:shadow-md transition-all flex items-center gap-1.5 text-[10px] font-black uppercase tracking-wider text-gray-650 cursor-pointer min-w-0"
                 >
-                  <Globe className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                  <Globe className="w-3 h-3 text-indigo-500 shrink-0" />
                   <span className="truncate">画像: {profileLabel}</span>
                 </button>
 
@@ -274,7 +287,7 @@ function RightPanelComponent({ isOpen, onClose, activeTab, setActiveTab, wordDat
               </div>
 
               {activeTab === 'assistant' && (
-                <>
+                <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     ref={settingsButtonRef}
                     type="button"
@@ -282,7 +295,7 @@ function RightPanelComponent({ isOpen, onClose, activeTab, setActiveTab, wordDat
                       playClick();
                       openEmbedSettings();
                     }}
-                    className="h-8 px-2.5 rounded-full border border-gray-150 bg-white/70 text-[9px] font-black uppercase tracking-wider text-gray-500 hover:text-[#1C64F2] hover:border-[#1C64F2]/30 transition cursor-pointer"
+                    className="h-7 px-2.5 rounded-full border border-gray-150 bg-white/80 text-[9px] font-black uppercase tracking-wider text-gray-500 hover:text-[#1C64F2] hover:border-[#1C64F2]/30 transition cursor-pointer whitespace-nowrap"
                     title="修改登录账号或记忆包"
                   >
                     对话设置
@@ -293,24 +306,13 @@ function RightPanelComponent({ isOpen, onClose, activeTab, setActiveTab, wordDat
                       playClick();
                       resetDifyChatbotSession();
                     }}
-                    className="h-8 px-2.5 rounded-full border border-gray-150 bg-white/70 text-[9px] font-black uppercase tracking-wider text-gray-500 hover:text-[#1C64F2] hover:border-[#1C64F2]/30 transition cursor-pointer"
+                    className="h-7 px-2.5 rounded-full border border-gray-150 bg-white/80 text-[9px] font-black uppercase tracking-wider text-gray-500 hover:text-[#1C64F2] hover:border-[#1C64F2]/30 transition cursor-pointer whitespace-nowrap"
                     title="清除本地过期会话并重新开始"
                   >
                     新对话
                   </button>
-                </>
+                </div>
               )}
-
-              <button
-                onClick={() => {
-                  playClick();
-                  onClose();
-                }}
-                className="p-1 rounded-full text-gray-400 hover:bg-gray-100 hover:text-[#FF5722] transition cursor-pointer"
-                title="收起分析舱"
-              >
-                <X className="w-5 h-5" />
-              </button>
             </div>
           </div>
 

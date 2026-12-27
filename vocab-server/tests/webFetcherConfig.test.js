@@ -8,7 +8,7 @@ const { fetchUrlContent } = require('../services/webFetcher');
 (async () => {
   try {
     await assert.rejects(
-      fetchUrlContent('https://example.com'),
+      fetchUrlContent('https://example.com', { validateUrl: async () => true }),
       /Server missing DIFY_FETCH_API_KEY/
     );
     console.log('webFetcher config test passed');

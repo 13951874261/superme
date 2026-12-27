@@ -397,31 +397,49 @@ function pickFallback(recentKeys) {
   return FALLBACK_SCENARIOS.find((item) => item.dedupe_key === oldestKey) || FALLBACK_SCENARIOS[0];
 }
 
-async function generateWithDify({ apiKey, baseUrl, recentKeys, scope, context, difficulty, userProfile }) {
+async function generateWithDify({
+  apiKey,
+  baseUrl,
+  recentKeys,
+  scope,
+  context,
+  difficulty,
+  userProfile,
+  fetchImpl,
+  timeoutMs = Number(process.env.PUSH_DIFY_TIMEOUT_MS || 30000),
+}) {
   if (!apiKey) return null;
-  const response = await fetch(`${baseUrl.replace(/\/$/, '')}/workflows/run`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      inputs: {
-        scene_scope: scope || DEFAULT_SCOPE,
-        preferred_context: context || '政商务与日常社交并行',
-        difficulty: difficulty || 'advanced',
-        avoid_topics: recentKeys.join(', '),
-        user_profile: userProfile || '',
-        generation_request: '生成一个新的高阶审美与社交博弈实操情境'
-      },
-      response_mode: 'blocking',
-      user: 'aesthetic-generator'
-    })
-  });
-  if (!response.ok) throw new Error(`Dify HTTP ${response.status}`);
-  const payload = await response.json();
-  const output = payload?.data?.outputs?.scenario_json
-    ?? payload?.data?.outputs?.text
-    ?? payload?.data?.outputs?.result;
-  const scenario = parseScenario(output);
-  return isValidScenario(scenario) ? normalizeScenario(scenario) : null;
+  const doFetch = fetchImpl || fetch;
+  const controller = new AbortController();
+  const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    const response = await doFetch(`${baseUrl.replace(/\/$/, '')}/workflows/run`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({
+        inputs: {
+          scene_scope: scope || DEFAULT_SCOPE,
+          preferred_context: context || '政商务与日常社交并行',
+          difficulty: difficulty || 'advanced',
+          avoid_topics: recentKeys.join(', '),
+          user_profile: userProfile || '',
+          generation_request: '生成一个新的高阶审美与社交博弈实操情境'
+        },
+        response_mode: 'blocking',
+        user: 'aesthetic-generator'
+      })
+    });
+    if (!response.ok) throw new Error(`Dify HTTP ${response.status}`);
+    const payload = await response.json();
+    const output = payload?.data?.outputs?.scenario_json
+      ?? payload?.data?.outputs?.text
+      ?? payload?.data?.outputs?.result;
+    const scenario = parseScenario(output);
+    return isValidScenario(scenario) ? normalizeScenario(scenario) : null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function initAestheticsPushTables(db) {
@@ -457,27 +475,79 @@ function initAestheticsPushTables(db) {
   db.prepare('CREATE INDEX IF NOT EXISTS idx_aesthetics_push_user_created ON daily_aesthetics_pushes(user_id, created_at)').run();
 }
 
-function createService({ db, apiKey, baseUrl }) {
+function createService({ db, apiKey, baseUrl, fetchImpl, syncBudgetMs }) {
   const getRecent = db.prepare('SELECT scenario_json FROM daily_aesthetics_pushes WHERE user_id = ? AND push_date >= date(?, ?) ORDER BY created_at DESC');
   const save = db.prepare('INSERT INTO daily_aesthetics_pushes (id, user_id, push_date, scenario_json, created_at) VALUES (?, ?, ?, ?, ?)');
+  const inflight = new Map();
+  const resolvedBudgetMs = typeof syncBudgetMs === 'number'
+    ? syncBudgetMs
+    : (fetchImpl ? 0 : Number(process.env.PUSH_SYNC_BUDGET_MS || 2500));
+
+  async function runGeneration({ userId, pushDate, recentKeys, scope, context, difficulty, userProfile }) {
+    try {
+      const scenario = await generateWithDify({ apiKey, baseUrl, recentKeys, scope, context, difficulty, userProfile, fetchImpl });
+      if (scenario && !recentKeys.includes(scenario.dedupe_key)) {
+        try {
+          save.run(crypto.randomUUID(), userId, pushDate, JSON.stringify(scenario), Date.now());
+        } catch (_) {}
+        return scenario;
+      }
+      return null;
+    } catch (error) {
+      console.warn('[Aesthetics Push] Dify generation failed:', error.message);
+      return null;
+    }
+  }
 
   async function getDailyPush({ userId = 'default-user', force = false, scope, context, difficulty, userProfile } = {}) {
     const pushDate = todayInShanghai();
     const recentRows = getRecent.all(userId, pushDate, `-${RETENTION_DAYS} days`);
     const recentKeys = recentRows.map((row) => parseScenario(row.scenario_json)?.dedupe_key).filter(Boolean);
-    let scenario = null;
-    let source = 'dify';
-    try {
-      scenario = await generateWithDify({ apiKey, baseUrl, recentKeys, scope, context, difficulty, userProfile });
-    } catch (error) {
-      console.warn('[Aesthetics Push] Dify generation failed:', error.message);
+
+    let genPromise;
+    if (force) {
+      genPromise = runGeneration({ userId, pushDate, recentKeys, scope, context, difficulty, userProfile });
+    } else {
+      genPromise = inflight.get(userId);
+      if (!genPromise) {
+        genPromise = runGeneration({ userId, pushDate, recentKeys, scope, context, difficulty, userProfile })
+          .finally(() => {
+            if (inflight.get(userId) === genPromise) inflight.delete(userId);
+          });
+        inflight.set(userId, genPromise);
+      }
     }
+
+    let scenario = null;
+    let timedOut = false;
+    if (resolvedBudgetMs > 0) {
+      const sentinel = Symbol('timeout');
+      let timer = null;
+      const raced = await Promise.race([
+        genPromise,
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(sentinel), resolvedBudgetMs);
+          timer.unref?.();
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+      if (raced === sentinel) {
+        timedOut = true;
+        genPromise.catch(() => {});
+      } else {
+        scenario = raced;
+      }
+    } else {
+      scenario = await genPromise;
+    }
+
+    let source = 'dify';
     if (!scenario || recentKeys.includes(scenario.dedupe_key)) {
       source = 'fallback';
       scenario = pickFallback(recentKeys);
+      save.run(crypto.randomUUID(), userId, pushDate, JSON.stringify(scenario), Date.now());
     }
-    save.run(crypto.randomUUID(), userId, pushDate, JSON.stringify(scenario), Date.now());
-    return { ...scenario, push_date: pushDate, source, refreshed: Boolean(force) };
+    return { ...scenario, push_date: pushDate, source, refreshed: Boolean(force), ...(timedOut ? { warming: true } : {}) };
   }
 
   return { getDailyPush };

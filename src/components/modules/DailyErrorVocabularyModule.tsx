@@ -66,7 +66,8 @@ export default function DailyErrorVocabularyModule() {
     const run = { theme, userId };
     pendingRef.current = run;
     const isCurrent = () => mountedRef.current && pendingRef.current === run && getAppUserId() === userId;
-    const deadline = Date.now() + DAILY_PACK_RACE_MS;
+    const startedAt = Date.now();
+    const deadline = startedAt + DAILY_PACK_RACE_MS;
     setIsLoading(true);
     setIsBackground(false);
     setError(null);
@@ -122,7 +123,7 @@ export default function DailyErrorVocabularyModule() {
     });
 
     // 整条链路共用 3 秒预算，包含输入准备、缓存读取、生成回执。
-    const raced = await withDailyPackRace(work);
+    const raced = await withDailyPackRace(work, Math.max(0, deadline - Date.now()));
     if (raced.isTimeout && isCurrent()) {
       setIsLoading(false);
       setIsBackground(true);
@@ -130,7 +131,6 @@ export default function DailyErrorVocabularyModule() {
         anchor: regenBtnRef.current,
         message: '3 秒未命中缓存，已转入后台生成，可在【任务中心】查看进度',
         tone: 'info',
-        toast: true,
       });
     }
   };

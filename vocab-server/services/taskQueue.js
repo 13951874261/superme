@@ -29,10 +29,15 @@ class InMemoryTaskQueue {
 
     // 从磁盘恢复任务队列
     this._load();
+    this._saveTimer = null;
+    this._writing = false;
+    this._dirty = false;
 
     // 定时清理过期任务 (每 10 分钟)
     if (process.env.NODE_ENV !== 'test') {
       this.cleanupInterval = setInterval(() => this.cleanup(), 10 * 60 * 1000);
+      this.cleanupInterval.unref?.();
+      process.once('beforeExit', () => this.flushSync());
     }
   }
 
@@ -60,19 +65,60 @@ class InMemoryTaskQueue {
     }
   }
 
-  /**
-   * 持久化任务队列到磁盘
-   */
-  _save() {
+  _buildPayload() {
+    return JSON.stringify({
+      version: 1,
+      savedAt: Date.now(),
+      tasks: Array.from(this.tasks.values())
+    }, null, 2);
+  }
+
+  flushSync() {
+    if (this._saveTimer) {
+      clearTimeout(this._saveTimer);
+      this._saveTimer = null;
+    }
     try {
-      const data = {
-        version: 1,
-        savedAt: Date.now(),
-        tasks: Array.from(this.tasks.values())
-      };
-      fs.writeFileSync(this.queuePath, JSON.stringify(data, null, 2), 'utf-8');
+      const tmpPath = `${this.queuePath}.tmp`;
+      fs.writeFileSync(tmpPath, this._buildPayload(), 'utf-8');
+      fs.renameSync(tmpPath, this.queuePath);
+      this._dirty = false;
     } catch (e) {
       console.error('[TaskQueue] 保存任务队列失败:', e.message);
+    }
+  }
+
+  async _flushAsync() {
+    this._saveTimer = null;
+    if (this._writing || !this._dirty) return;
+    this._writing = true;
+    try {
+      while (this._dirty) {
+        this._dirty = false;
+        const payload = this._buildPayload();
+        const tmpPath = `${this.queuePath}.tmp`;
+        await fs.promises.writeFile(tmpPath, payload, 'utf-8');
+        await fs.promises.rename(tmpPath, this.queuePath);
+      }
+    } catch (e) {
+      console.error('[TaskQueue] 异步保存任务队列失败:', e.message);
+    } finally {
+      this._writing = false;
+    }
+  }
+
+  /**
+   * 持久化任务队列到磁盘（测试环境同步写盘，生产环境异步去抖原子写盘）
+   */
+  _save() {
+    if (process.env.NODE_ENV === 'test') {
+      this.flushSync();
+      return;
+    }
+    this._dirty = true;
+    if (!this._saveTimer) {
+      this._saveTimer = setTimeout(() => { void this._flushAsync(); }, 150);
+      this._saveTimer.unref?.();
     }
   }
 
@@ -82,7 +128,7 @@ class InMemoryTaskQueue {
    * @param {string} name 任务名称
    * @returns {object}
    */
-  createTask(type, name) {
+  createTask(type, name, meta = null) {
     const id = `task_${type}_${crypto.randomBytes(8).toString('hex')}`;
     const task = {
       id,
@@ -96,6 +142,9 @@ class InMemoryTaskQueue {
       result: null,
       error: null
     };
+    if (meta && typeof meta === 'object' && meta.userId) {
+      task.userId = String(meta.userId);
+    }
     this.tasks.set(id, task);
     this._save(); // 立即持久化
     return task;

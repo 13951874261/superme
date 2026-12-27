@@ -3,7 +3,7 @@ const http = require('http');
 const { JSDOM } = require('jsdom');
 const { Readability } = require('@mozilla/readability');
 const TurndownService = require('turndown');
-const { validateUrl } = require('./urlValidator');
+const { validateUrl, InvalidUrlError } = require('./urlValidator');
 const { sanitizeMarkdown } = require('./markdownSanitizer');
 
 const REQUEST_TIMEOUT_MS = 60_000;
@@ -49,30 +49,54 @@ function postJson(urlString, headers, body, insecureTls, maxBytes = MAX_HTML_RES
   });
 }
 
+const ANTI_BOT_MESSAGE = '该网站启用了反爬人机验证，暂不支持自动抓取，请手动复制正文或上传文件导入';
+
+function isAntiBotBlockedError(status, text) {
+  if (![403, 422, 502, 503].includes(Number(status))) return false;
+  return /anti-bot|captcha|datadome|cloudflare.*challenge|human verification/i.test(String(text || ''));
+}
+
+function createAntiBotError(status, rawText) {
+  const err = new Error(ANTI_BOT_MESSAGE);
+  err.code = 'ANTI_BOT_BLOCKED';
+  err.statusCode = 502;
+  err.status = status;
+  err.skipFallback = true;
+  err.upstreamDetail = String(rawText || '').slice(0, 300);
+  return err;
+}
+
 async function postJsonWithRetry(urlString, headers, body, insecureTls, maxBytes, deps = {}) {
   const post = deps.post || postJson;
   const now = deps.now || Date.now;
   const log = deps.log || console.info;
+  const logTag = deps.logTag || 'AOW HTML';
+  const errorPrefix = deps.errorPrefix || 'AOW HTML crawl failed';
   for (let attempt = 1; attempt <= 2; attempt++) {
     const startedAt = now();
-    log(`[AOW HTML] attempt=${attempt} started timeoutMs=${REQUEST_TIMEOUT_MS}`);
+    log(`[${logTag}] attempt=${attempt} started timeoutMs=${REQUEST_TIMEOUT_MS}`);
     try {
       const response = await post(urlString, headers, body, insecureTls, maxBytes);
       const bytes = Buffer.byteLength(response.text || '', 'utf8');
       if (response.status < 200 || response.status >= 300) {
-        const error = new Error(`AOW HTML crawl failed: ${response.status} - ${response.text.substring(0, 500)}`);
+        if (isAntiBotBlockedError(response.status, response.text)) {
+          const antiBotErr = createAntiBotError(response.status, response.text);
+          antiBotErr.bytes = bytes;
+          throw antiBotErr;
+        }
+        const error = new Error(`${errorPrefix}: ${response.status} - ${response.text.substring(0, 500)}`);
         error.status = response.status;
         error.bytes = bytes;
         throw error;
       }
-      log(`[AOW HTML] attempt=${attempt} success elapsedMs=${now() - startedAt} status=${response.status} bytes=${bytes}`);
+      log(`[${logTag}] attempt=${attempt} success elapsedMs=${now() - startedAt} status=${response.status} bytes=${bytes}`);
       return response;
     } catch (error) {
-      log(`[AOW HTML] attempt=${attempt} failed elapsedMs=${now() - startedAt} status=${error.status || 0} bytes=${error.bytes || 0} error=${error.message}`);
-      if (attempt === 2 || !/ETIMEDOUT|ECONNRESET|ENOTFOUND|ECONNREFUSED|ENETUNREACH|EAI_AGAIN/i.test(error.message)) throw error;
+      log(`[${logTag}] attempt=${attempt} failed elapsedMs=${now() - startedAt} status=${error.status || 0} bytes=${error.bytes || 0} error=${error.message}`);
+      if (error.code === 'ANTI_BOT_BLOCKED' || attempt === 2 || !/ETIMEDOUT|ECONNRESET|ENOTFOUND|ECONNREFUSED|ENETUNREACH|EAI_AGAIN/i.test(error.message)) throw error;
     }
   }
-  throw new Error('AOW HTML request failed');
+  throw new Error(`${logTag} request failed`);
 }
 
 const END_SECTION_PATTERN = /^(?:#{1,6}\s*)?(?:up next|related (?:stories|articles|content)|recommended(?: articles| content| for you)?|you may also like|most popular(?: news| opinion)?|further reading|more from|reader comments?|comments?|join the conversation|videos?|choose your .*subscription|continue reading|footer links|content frame|相关推荐|推荐阅读|热门(?:新闻|文章)?|评论|参与讨论|更多内容|页脚)\s*[:.!：。]?$/i;
@@ -116,17 +140,86 @@ function extractArticle(html, urlString) {
   return extractArticleFromMarkdown(markdown, title);
 }
 
+function isUsableCrawl4aiToken(token) {
+  const val = String(token || '').trim();
+  return Boolean(val) && val !== '[REDACTED_SECRET]';
+}
+
+function extractCrawl4aiMarkdown(data) {
+  if (!data || typeof data !== 'object') return '';
+  if (typeof data.markdown === 'string') return data.markdown;
+  if (data.markdown && typeof data.markdown === 'object') {
+    return data.markdown.fit_markdown || data.markdown.raw_markdown || data.markdown.markdown_with_citations || data.markdown.text || '';
+  }
+  if (data.result && typeof data.result === 'object') {
+    if (typeof data.result.markdown === 'string') return data.result.markdown;
+    if (data.result.markdown && typeof data.result.markdown === 'object') {
+      return data.result.markdown.fit_markdown || data.result.markdown.raw_markdown || data.result.markdown.text || '';
+    }
+  }
+  return '';
+}
+
 async function fetchAndExtractWebArticle(urlString, deps = {}) {
   const validate = deps.validateUrl || validateUrl;
   if (!await validate(urlString)) {
-    throw new Error('Web fetch failed: invalid URL or restricted network address');
+    throw new InvalidUrlError('Web fetch failed: invalid URL or restricted network address');
+  }
+  const post = deps.postJsonWithRetry || postJsonWithRetry;
+  const crawl4aiToken = String(process.env.CRAWL4AI_API_TOKEN || '').trim();
+  if (isUsableCrawl4aiToken(crawl4aiToken)) {
+    const crawlBase = (process.env.CRAWL4AI_BASE_URL || 'https://crawl.234124123.xyz').replace(/\/$/, '');
+    const crawlEndpoint = `${crawlBase}/md`;
+    const crawlInsecureTls = /^(1|true)$/i.test(process.env.CRAWL4AI_INSECURE_TLS || '')
+      || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(new URL(crawlEndpoint).hostname);
+    const crawlResp = await post(
+      crawlEndpoint,
+      {
+        Authorization: `Bearer ${crawl4aiToken}`,
+        'Content-Type': 'application/json',
+      },
+      JSON.stringify({ url: urlString }),
+      crawlInsecureTls,
+      MAX_HTML_RESPONSE_BYTES,
+      { logTag: 'Crawl4AI', errorPrefix: 'Crawl4AI crawl failed' }
+    );
+    if (crawlResp.status < 200 || crawlResp.status >= 300) {
+      if (isAntiBotBlockedError(crawlResp.status, crawlResp.text)) {
+        throw createAntiBotError(crawlResp.status, crawlResp.text);
+      }
+      const crawlErr = new Error(`Crawl4AI crawl failed: ${crawlResp.status} - ${String(crawlResp.text || '').substring(0, 500)}`);
+      crawlErr.status = crawlResp.status;
+      if (crawlResp.status >= 400) crawlErr.skipFallback = true;
+      throw crawlErr;
+    }
+    let crawlData;
+    try {
+      crawlData = JSON.parse(crawlResp.text || '{}');
+    } catch {
+      throw new Error(`Crawl4AI crawl returned non-JSON: ${String(crawlResp.text || '').substring(0, 200)}`);
+    }
+    if (crawlData.success === false) {
+      throw new Error(`Crawl4AI crawl unsuccessful: ${crawlData.error || crawlData.message || 'unknown error'}`);
+    }
+    const rawMd = extractCrawl4aiMarkdown(crawlData);
+    const cleaned = sanitizeMarkdown(rawMd);
+    if (!cleaned || cleaned.length < 20) {
+      throw new Error('Crawl4AI returned no readable Markdown');
+    }
+    const fallbackTitle = crawlData.title || crawlData.metadata?.title || 'Untitled web page';
+    try {
+      return extractArticleFromMarkdown(cleaned, fallbackTitle);
+    } catch {
+      const headingMatch = cleaned.match(/^#\s+(.+)$/m);
+      const title = headingMatch ? headingMatch[1].trim() : fallbackTitle;
+      return { success: true, title, markdown: cleaned, length: cleaned.length };
+    }
   }
   const apiKey = process.env.AOW_CRAWL_API_KEY;
   if (!apiKey) throw new Error('Server missing AOW_CRAWL_API_KEY');
   const endpoint = process.env.AOW_CRAWL_ENDPOINT || 'https://aow2.234124123.xyz/aow/crawl';
   const insecureTls = /^(1|true)$/i.test(process.env.AOW_CRAWL_INSECURE_TLS || '')
     || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(new URL(endpoint).hostname);
-  const post = deps.postJsonWithRetry || postJsonWithRetry;
   const response = await post(endpoint, {
     Authorization: `Bearer ${apiKey}`,
     'Content-Type': 'application/json',
@@ -146,4 +239,4 @@ async function fetchAndExtractWebArticle(urlString, deps = {}) {
   return extractArticle(data.html, urlString);
 }
 
-module.exports = { fetchAndExtractWebArticle, extractArticle, extractArticleFromMarkdown, postJson, postJsonWithRetry, REQUEST_TIMEOUT_MS };
+module.exports = { fetchAndExtractWebArticle, extractArticle, extractArticleFromMarkdown, postJson, postJsonWithRetry, isAntiBotBlockedError, ANTI_BOT_MESSAGE, REQUEST_TIMEOUT_MS };

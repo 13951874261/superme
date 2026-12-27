@@ -1046,7 +1046,7 @@ export default function SpeakModule({ setActiveModule }: SpeakModuleProps = {}) 
             </button>
           </div>
 
-          <div className="flex border-b border-slate-100 pb-3 mb-6 overflow-x-auto gap-2">
+          <div className="flex flex-wrap border-b border-slate-100 pb-3 mb-6 gap-2">
 
             {[
               { id: 'structural', label: '结构化逻辑表达', icon: <Sliders className="w-4 h-4" /> },
@@ -1062,7 +1062,7 @@ export default function SpeakModule({ setActiveModule }: SpeakModuleProps = {}) 
                   setActiveTab(tab.id as any);
                   generateAITopic();
                 }}
-                className={`flex items-center gap-1.5 px-4 py-2 text-xs font-bold rounded-xl transition-all whitespace-nowrap ${
+                className={`flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold rounded-xl transition-all whitespace-nowrap ${
                   isCyberLocked && activeTab !== tab.id ? 'opacity-50 cursor-not-allowed' : ''
                 } ${
                   activeTab === tab.id 

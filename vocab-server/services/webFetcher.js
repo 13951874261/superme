@@ -1,6 +1,6 @@
 const https = require('https');
 const http = require('http');
-const { validateUrl } = require('./urlValidator');
+const { validateUrl, InvalidUrlError } = require('./urlValidator');
 const { sanitizeMarkdown } = require('./markdownSanitizer');
 
 function isIpHostname(hostname) {
@@ -74,6 +74,30 @@ async function postJsonWithRetry(urlString, headers, body, insecureTls) {
   throw lastErr;
 }
 
+function isUsableCrawl4aiToken(token) {
+  const val = String(token || '').trim();
+  return Boolean(val) && val !== '[REDACTED_SECRET]';
+}
+
+function extractMarkdownFromCrawlPayload(data) {
+  if (!data || typeof data !== 'object') return '';
+  if (typeof data.markdown === 'string') return data.markdown;
+  if (data.markdown && typeof data.markdown === 'object') {
+    return data.markdown.fit_markdown || data.markdown.raw_markdown || data.markdown.markdown_with_citations || data.markdown.text || '';
+  }
+  if (data.result && typeof data.result === 'object') {
+    if (typeof data.result.markdown === 'string') return data.result.markdown;
+    if (data.result.markdown && typeof data.result.markdown === 'object') {
+      return data.result.markdown.fit_markdown || data.result.markdown.raw_markdown || data.result.markdown.text || '';
+    }
+  }
+  if (typeof data.content === 'string') return data.content;
+  if (data.content && typeof data.content === 'object') {
+    return data.content.markdown || data.content.text || '';
+  }
+  return '';
+}
+
 /**
  * Fetch webpage content and convert to Markdown.
  * @param {string} urlString
@@ -84,7 +108,49 @@ async function fetchUrlContent(urlString, deps = {}) {
   const post = deps.postJsonWithRetry || postJsonWithRetry;
   const isValid = await validate(urlString);
   if (!isValid) {
-    throw new Error('Web fetch failed: invalid URL or restricted network address');
+    throw new InvalidUrlError('Web fetch failed: invalid URL or restricted network address');
+  }
+
+  const crawl4aiToken = String(process.env.CRAWL4AI_API_TOKEN || '').trim();
+  if (isUsableCrawl4aiToken(crawl4aiToken)) {
+    const crawlBase = (process.env.CRAWL4AI_BASE_URL || 'https://crawl.234124123.xyz').replace(/\/$/, '');
+    const crawlUrl = `${crawlBase}/md`;
+    const crawlHostname = new URL(crawlUrl).hostname;
+    const crawlInsecureTls = process.env.CRAWL4AI_INSECURE_TLS === '1'
+      || process.env.CRAWL4AI_INSECURE_TLS === 'true'
+      || isIpHostname(crawlHostname);
+    const crawlResp = await post(crawlUrl, {
+      Authorization: `Bearer ${crawl4aiToken}`,
+      'Content-Type': 'application/json',
+    }, JSON.stringify({ url: urlString }), crawlInsecureTls);
+    if (crawlResp.status < 200 || crawlResp.status >= 300) {
+      throw new Error(`Crawl4AI fetch failed: ${crawlResp.status} - ${String(crawlResp.text || '').slice(0, 300)}`);
+    }
+    let crawlData = {};
+    try {
+      crawlData = crawlResp.text ? JSON.parse(crawlResp.text) : {};
+    } catch {
+      throw new Error(`Crawl4AI returned non-JSON: ${String(crawlResp.text || '').slice(0, 200)}`);
+    }
+    if (crawlData.success === false) {
+      throw new Error(`Crawl4AI crawl unsuccessful: ${crawlData.error || crawlData.message || 'unknown error'}`);
+    }
+    let crawlMarkdown = extractMarkdownFromCrawlPayload(crawlData);
+    if (!crawlMarkdown) {
+      throw new Error('Web page parsed but no readable text content was extracted');
+    }
+    crawlMarkdown = sanitizeMarkdown(crawlMarkdown);
+    let crawlTitle = crawlData.title || crawlData.metadata?.title || '';
+    if (!crawlTitle) {
+      const titleMatch = crawlMarkdown.match(/^#\s+(.+)$/m);
+      crawlTitle = titleMatch ? titleMatch[1].trim() : 'Untitled web page';
+    }
+    return {
+      success: true,
+      title: crawlTitle,
+      markdown: crawlMarkdown,
+      length: crawlMarkdown.length,
+    };
   }
 
   const apiKey = process.env.DIFY_FETCH_API_KEY;
@@ -170,4 +236,4 @@ async function fetchUrlContent(urlString, deps = {}) {
   };
 }
 
-module.exports = { fetchUrlContent };
+module.exports = { fetchUrlContent, extractMarkdownFromCrawlPayload };

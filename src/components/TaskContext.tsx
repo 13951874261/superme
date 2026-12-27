@@ -82,7 +82,10 @@ interface TaskContextType {
 
 const TaskContext = createContext<TaskContextType | undefined>(undefined);
 
-const API_BASE = import.meta.env.DEV ? 'http://localhost:3001' : '';
+const isLocalDevHost =
+  typeof window !== 'undefined' &&
+  (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
+const API_BASE = import.meta.env.DEV && isLocalDevHost ? 'http://localhost:3001' : '';
 const POLL_REQUEST_TIMEOUT_MS = 10_000;
 const POLL_MAX_TRANSIENT_FAILURES = 6;
 

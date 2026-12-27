@@ -46,10 +46,35 @@ const upload = multer({ dest: uploadDir });
 // ??????????????
 require('dotenv').config({ path: path.join(__dirname, '.env') });
 
-const KNOWLEAGE_PRO_SCENARIOS_DATASET_ID = process.env.DIFY_KB_DATASET_ID || 'b336a681-9550-45ec-b10b-50ced58722bb';
+const KNOWLEAGE_PRO_SCENARIOS_DATASET_ID = process.env.DIFY_SCENARIOS_DATASET_ID || process.env.DIFY_KB_DATASET_ID || 'b336a681-9550-45ec-b10b-50ced58722bb';
 
 const app = express();
-app.use(cors());
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
+const defaultAllowedOrigins = new Set([
+  'https://app.liujingzhuwo.site',
+  'https://www.liujingzhuwo.site',
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+]);
+for (const raw of String(process.env.CORS_ALLOWED_ORIGINS || '').split(',')) {
+  const trimmed = raw.trim().replace(/\/$/, '');
+  if (trimmed) defaultAllowedOrigins.add(trimmed);
+}
+if (process.env.DIFY_WEB_BASE_URL) {
+  try { defaultAllowedOrigins.add(new URL(process.env.DIFY_WEB_BASE_URL).origin); } catch (_) {}
+}
+app.use(cors({
+  origin(origin, callback) {
+    if (!origin) return callback(null, true);
+    const normalized = String(origin).replace(/\/$/, '');
+    if (defaultAllowedOrigins.has(normalized)) return callback(null, true);
+    return callback(null, false);
+  },
+  credentials: true,
+}));
 app.use(bodyParser.json({ limit: '100mb' }));
 
 // ??????????????????????????????
@@ -151,6 +176,21 @@ if (isProd && !fs.existsSync(path.dirname(dbPath))) {
 
 const db = new Database(dbPath);
 db.pragma('journal_mode = WAL');
+db.pragma('busy_timeout = 5000');
+
+if (process.env.NODE_ENV !== 'test') {
+  let _lastLoopTick = Date.now();
+  const _loopTimer = setInterval(() => {
+    const now = Date.now();
+    const lagMs = now - _lastLoopTick - 1000;
+    _lastLoopTick = now;
+    if (lagMs > 500) {
+      const rssMb = Math.round(process.memoryUsage().rss / 1048576);
+      console.warn(`[Perf] Event loop lag detected: ${lagMs}ms (rss=${rssMb}MB)`);
+    }
+  }, 1000);
+  _loopTimer.unref?.();
+}
 initFreeOralTables(db);
 
 // ????????vocabulary ???
@@ -338,6 +378,8 @@ try {
   db.prepare('CREATE INDEX IF NOT EXISTS idx_dict_log_success ON dict_query_log(is_success)').run();
   db.prepare('CREATE INDEX IF NOT EXISTS idx_dict_log_level ON dict_query_log(is_success, level)').run();
   db.prepare('CREATE INDEX IF NOT EXISTS idx_dict_log_user_word ON dict_query_log(user_id, word, dict_type, is_success)').run();
+  db.prepare('CREATE INDEX IF NOT EXISTS idx_dict_log_word_success ON dict_query_log(word COLLATE NOCASE, is_success, created_at DESC)').run();
+  db.prepare('CREATE INDEX IF NOT EXISTS idx_dict_log_created_at ON dict_query_log(created_at DESC)').run();
   db.prepare('CREATE INDEX IF NOT EXISTS idx_training_attempt_session ON training_attempts(session_id)').run();
   db.prepare('CREATE INDEX IF NOT EXISTS idx_training_attempt_user_scene ON training_attempts(user_id, scene_type, module_type)').run();
   console.log('Migration: Created performance indexes successfully.');
@@ -556,13 +598,60 @@ const bookJobRunner = createBookJobRunner({ db, jobService: bookJobs, extractor:
 const bookFrameworkRunner = createBookJobRunner({ db, jobService: bookJobs, frameworkService: bookFramework, jobType: 'framework' });
 const authService = createAuthService(db);
 app.use('/api/auth', createAuthRouter({ auth: authService, production: isProd }));
-app.use('/api/books', (req, res, next) => bookFeatureEnabled ? next() : res.status(503).json({ success: false, errorCode: 'BOOK_FEATURE_DISABLED', error: 'book feature is disabled' }));
 app.use('/api', requireAuth(authService), bindAuthenticatedUser);
 app.use('/api/temp_audio', express.static(tempAudioDir, { setHeaders: (res) => res.setHeader('Content-Type', 'audio/mpeg') }));
-app.use('/api/daily_listen_audio', express.static(dailyListenAudioDir));
-app.use('/api/daily_long_articles', express.static(dailyLongArticlesDir));
+function requireOwnedUserSubdir(req, res, next) {
+  let decodedPath = '';
+  try {
+    decodedPath = decodeURIComponent(String(req.path || ''));
+  } catch {
+    return res.status(400).json({ success: false, error: 'Invalid path encoding' });
+  }
+  if (decodedPath.includes('\0') || decodedPath.includes('\\') || decodedPath.split('/').includes('..')) {
+    return res.status(400).json({ success: false, error: 'Invalid path' });
+  }
+  const segments = decodedPath.split('/').filter(Boolean);
+  const ownerDir = segments[0] || '';
+  if (!ownerDir || ownerDir !== req.auth?.userId) {
+    return res.status(403).json({ success: false, error: 'Forbidden' });
+  }
+  next();
+}
+
+function getAdminUsersSet() {
+  return new Set(
+    String(process.env.SUPER_AGENT_ADMIN_USERS || '')
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean)
+  );
+}
+
+function requireAdminUser(req, res, next) {
+  const admins = getAdminUsersSet();
+  if (!req.auth?.userId || !admins.has(req.auth.userId)) {
+    if (req.file?.path) {
+      try { fs.unlinkSync(req.file.path); } catch (_) {}
+    }
+    return res.status(403).json({
+      success: false,
+      error: '仅管理员可修改全局 YouTube 配置（需配置 SUPER_AGENT_ADMIN_USERS）',
+    });
+  }
+  next();
+}
+
+function sanitizeUploadFileName(rawName, fallback = 'upload.bin') {
+  const base = path.basename(String(rawName || fallback));
+  const cleaned = base.replace(/[^a-zA-Z0-9._\u4e00-\u9fa5-]/g, '_');
+  return cleaned || fallback;
+}
+
+app.use('/api/daily_listen_audio', requireOwnedUserSubdir, express.static(dailyListenAudioDir));
+app.use('/api/daily_long_articles', requireOwnedUserSubdir, express.static(dailyLongArticlesDir));
 app.use('/api/long_audio', express.static(longAudioDir));
 app.use('/api/temp_videos', express.static(tempVideoDir));
+app.use('/api/books', (req, res, next) => bookFeatureEnabled ? next() : res.status(503).json({ success: false, errorCode: 'BOOK_FEATURE_DISABLED', error: 'book feature is disabled' }));
 app.use('/api/books', createBookRouter({
   db,
   storageRoot: bookStorageRoot,
@@ -1300,7 +1389,10 @@ function recallMemoryForUser(userId, query, topK = 5) {
 }
 
 const DREAMING_MIN_PATTERN_COUNT = 2;
-const MEMORY_KB_DATASET_ID_DEFAULT = 'b336a681-9550-45ec-b10b-50ced58722bb';
+const MEMORY_KB_DATASET_ID_DEFAULT = process.env.DIFY_MEMORY_KB_DATASET_ID || process.env.DIFY_KB_DATASET_ID || 'b336a681-9550-45ec-b10b-50ced58722bb';
+if (process.env.NODE_ENV !== 'test' && KNOWLEAGE_PRO_SCENARIOS_DATASET_ID === MEMORY_KB_DATASET_ID_DEFAULT) {
+  console.warn('[KB Config Warning] 业务场景库与记忆库当前共用同一 Dataset ID，建议通过 DIFY_SCENARIOS_DATASET_ID 与 DIFY_MEMORY_KB_DATASET_ID 拆离。');
+}
 const L0_TURNS_MAX = 100;
 const L1_SUMMARIES_MAX = 40;
 const DREAM_BACKOFF_HTTP_STATUSES = new Set([429, 502, 503, 504]);
@@ -2175,9 +2267,45 @@ function calculateNextReview(quality, repetitions, easeFactor, interval) {
 }
 
 const DEFAULT_IMAGE_GEN_MODELS = [
-  'agnes-image-2.1-flash',
-  'agnes-image-2.0-flash'
+  'cx/gpt-image-2.5'
 ];
+
+function normalizeBase64(raw) {
+  let s = String(raw || '').trim().replace(/\s+/g, '');
+  if (!s) return '';
+  s = s.replace(/-/g, '+').replace(/_/g, '/');
+  const rem = s.length % 4;
+  if (rem > 0) s += '='.repeat(4 - rem);
+  return s;
+}
+
+function parseImageGenResponseText(rawText, contentType = '') {
+  const text = String(rawText || '').trim();
+  if (!text) return {};
+  const isSse = String(contentType || '').toLowerCase().includes('text/event-stream')
+    || /(^|\n)\s*(event|data):\s*/.test(text);
+  if (isSse) {
+    let best = null;
+    for (const line of text.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('data:')) continue;
+      const payloadStr = trimmed.slice(5).trim();
+      if (!payloadStr || payloadStr === '[DONE]') continue;
+      try {
+        const parsed = JSON.parse(payloadStr);
+        if (parsed && typeof parsed === 'object') {
+          if (parsed.data || parsed.url || parsed.image_url || parsed.preview || parsed.error) {
+            best = parsed;
+          } else if (!best) {
+            best = parsed;
+          }
+        }
+      } catch (_) {}
+    }
+    if (best) return best;
+  }
+  return JSON.parse(text);
+}
 
 function extractGeneratedImageUrl(responseData) {
   const firstImage = Array.isArray(responseData?.data) ? responseData.data[0] : null;
@@ -2190,7 +2318,8 @@ function extractGeneratedImageUrl(responseData) {
     downloadUrl = firstImage.url;
     revisedPrompt = firstImage.revised_prompt || '';
   } else if (firstImage?.b64_json) {
-    imageUrl = `data:image/png;base64,${firstImage.b64_json}`;
+    const cleanB64 = normalizeBase64(firstImage.b64_json);
+    imageUrl = `data:image/png;base64,${cleanB64}`;
     downloadUrl = imageUrl;
     revisedPrompt = firstImage.revised_prompt || '';
   } else if (responseData?.url) {
@@ -2217,6 +2346,21 @@ function extractGeneratedImageUrl(responseData) {
 }
 
 function buildImageGenerationPayload(model, prompt) {
+  if (model === 'cx/gpt-image-2.5' || String(model || '').startsWith('cx/')) {
+    return {
+      model,
+      prompt,
+      n: 1,
+      size: 'auto',
+      quality: 'auto',
+      background: 'auto',
+      image_detail: 'high',
+      output_format: 'png',
+      watermark: true,
+      prompt_extend: true,
+    };
+  }
+
   if (model === 'agnes-image-2.1-flash' || model === 'agnes-image-2.0-flash') {
     return {
       model,
@@ -2297,6 +2441,7 @@ async function tryGenerateImageOnce(baseUrl, apiKey, model, prompt) {
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${apiKey}`,
+      ...(String(model || '').startsWith('cx/') ? { Accept: 'text/event-stream' } : {}),
     },
     ...(isHttps && insecureTls ? { rejectUnauthorized: false } : {}),
   };
@@ -2309,7 +2454,7 @@ async function tryGenerateImageOnce(baseUrl, apiKey, model, prompt) {
         const rawText = Buffer.concat(chunks).toString('utf8');
         let responseData = {};
         try {
-          responseData = rawText ? JSON.parse(rawText) : {};
+          responseData = rawText ? parseImageGenResponseText(rawText, res.headers['content-type']) : {};
         } catch (error) {
           resolve({
             ok: false,
@@ -2335,6 +2480,10 @@ async function tryGenerateImageOnce(baseUrl, apiKey, model, prompt) {
 
         resolve({ ok: true, imageUrl, downloadUrl, revisedPrompt });
       });
+    });
+
+    req.setTimeout(180000, () => {
+      req.destroy(new Error('生图服务响应超时 (180s)'));
     });
 
     req.on('error', (error) => {
@@ -2370,7 +2519,7 @@ function formatDifyModelError(raw) {
       'Dify 下游 LLM 推理服务不可用（融合面板所有模型均失败或连接超时）。',
       '长文生成应用：materail_generate_url_enhanced',
       '鉴权环境变量：DIFY_ENGLISH_MASTERY_KEY',
-      `本地兜底网关：${process.env.LLM_URL || 'https://fet.234124123.xyz/v1/chat/completions'}（模型 ${process.env.LLM_MODELS || 'mart-paid'}）。`,
+      `本地兜底网关：${process.env.LLM_URL || 'http://192.210.136.140:20128/v1/chat/completions'}（模型 ${process.env.LLM_MODELS || 'mart_cursor'}）。`,
       '请在 Dify → 设置 → 模型供应商 → OpenAI-API-compatible 检查 Base URL 与模型名，或在 aow 网关后台检查通道健康状态。',
     ].join(' ');
   }
@@ -3034,7 +3183,7 @@ app.post('/api/listen/sync-long-article-to-listen', async (req, res) => {
 // ==========================================
 // 听力材料上传接口（保存文件并返回URL）
 // ==========================================
-app.post('/api/listen/upload-audio', upload.any(), async (req, res) => {
+app.post('/api/listen/upload-audio', upload.any(), bindAuthenticatedUser, async (req, res) => {
   try {
     const file = req.files?.[0];
     if (!file) {
@@ -3042,7 +3191,7 @@ app.post('/api/listen/upload-audio', upload.any(), async (req, res) => {
     }
 
     // 生成唯一文件名避免冲突
-    const uniqueName = `${Date.now()}-${file.originalname}`;
+    const uniqueName = `${Date.now()}-${sanitizeUploadFileName(file.originalname, 'audio.mp3')}`;
     const filePath = path.join(__dirname, 'public', 'long_audio', uniqueName);
 
     // 保存上传的文件
@@ -3052,7 +3201,7 @@ app.post('/api/listen/upload-audio', upload.any(), async (req, res) => {
     let transcript = '';
     try {
       const { transcribeAudioFile } = require('./services/audioTranscriptionService');
-      const userId = req.body ? (req.body.userId || 'default-user') : 'default-user';
+      const userId = req.auth?.userId || (req.body ? (req.body.userId || 'default-user') : 'default-user');
       transcript = await transcribeAudioFile({ ...file, path: filePath }, userId);
 
       const transcriptDir = path.join(__dirname, 'public', 'long_audio_transcripts');
@@ -3085,8 +3234,7 @@ app.post('/api/listen/upload-audio', upload.any(), async (req, res) => {
   }
 });
 
-// 提供 long_audio 目录的静态访问
-app.use('/api/long_audio', express.static(path.join(__dirname, 'public', 'long_audio')));
+// long_audio 静态访问已统一在认证中间件之后挂载
 
 
 // ==========================================
@@ -3484,38 +3632,11 @@ function requireVocabUserId(req, res) {
 
 // 统计：按当前登录账号隔离
 
-// ponytail: lightweight in-memory micro-cache for high-frequency readonly routes
-const _routeMicroCache = new Map();
-function getRouteCache(key) {
-  const item = _routeMicroCache.get(key);
-  if (!item) return null;
-  if (Date.now() > item.expireAt) {
-    _routeMicroCache.delete(key);
-    return null;
-  }
-  return item.value;
-}
-function setRouteCache(key, value, ttlMs = 15000) {
-  _routeMicroCache.set(key, { value, expireAt: Date.now() + ttlMs });
-}
-function invalidateRouteCache(prefix) {
-  for (const k of _routeMicroCache.keys()) {
-    if (k.startsWith(prefix)) {
-      _routeMicroCache.delete(k);
-    }
-  }
-}
-
 app.get('/api/vocab/stats', (req, res) => {
   try {
     const userId = requireVocabUserId(req, res);
     if (!userId) return;
     const category = parseVocabCategory(req.query.category);
-    const cacheKey = `vocab_stats:${userId}:${category || 'all'}`;
-    const cached = getRouteCache(cacheKey);
-    if (cached) {
-      return res.json(cached);
-    }
     const total = category
       ? db.prepare('SELECT COUNT(*) as count FROM vocabulary WHERE user_id = ? AND category = ?').get(userId, category)?.count || 0
       : db.prepare('SELECT COUNT(*) as count FROM vocabulary WHERE user_id = ?').get(userId)?.count || 0;
@@ -3523,9 +3644,7 @@ app.get('/api/vocab/stats', (req, res) => {
     const dueToday = category
       ? db.prepare('SELECT COUNT(*) as count FROM vocabulary WHERE user_id = ? AND category = ? AND next_review_date <= ? AND repetitions < 999').get(userId, category, now)?.count || 0
       : db.prepare('SELECT COUNT(*) as count FROM vocabulary WHERE user_id = ? AND next_review_date <= ? AND repetitions < 999').get(userId, now)?.count || 0;
-    const payload = { total, dueToday };
-    setRouteCache(cacheKey, payload, 15000);
-    res.json(payload);
+    res.json({ total, dueToday });
   } catch (error) {
     res.status(500).json({ error: 'Database error' });
   }
@@ -3701,7 +3820,7 @@ app.get('/api/vocab/item/:id', (req, res) => {
   try {
     const userId = requireVocabUserId(req, res);
     if (!userId) return;
-        const row = db.prepare('SELECT * FROM vocabulary WHERE id = ?').get(req.params.id);
+        const row = db.prepare('SELECT * FROM vocabulary WHERE id = ? AND user_id = ?').get(req.params.id, userId);
     if (!row) return res.status(404).json({ error: 'Word not found' });
     res.json({
       ...row,
@@ -3715,9 +3834,6 @@ app.get('/api/vocab/item/:id', (req, res) => {
 
 // 单条词汇存入生词本（绑定 userId）
 app.post('/api/vocab/add', (req, res) => {
-  if (req.body && req.body.userId) {
-    invalidateRouteCache('vocab_stats:' + req.body.userId);
-  }
   try {
     const userId = requireVocabUserId(req, res);
     if (!userId) return;
@@ -4160,7 +4276,7 @@ async function queryDifyDictOnBackend(word, dictType) {
         db.prepare(`
           INSERT INTO dict_query_log (id, word, dict_type, direction, user_context, locale, is_success, response_payload, level, created_at)
           VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
-        `).run(crypto.randomUUID(), word.trim(), cleanDictType, direction, '', 'zh-CN', JSON.stringify(parsedResult), level, Date.now());
+        `).run(crypto.randomUUID(), word.trim(), cleanDictType, direction, '', 'zh-CN', JSON.stringify(compactDictResultForStorage(parsedResult)), level, Date.now());
       } catch (logErr) {
         console.error('[Backend Export Worker] Cache Write Error:', logErr.message);
       }
@@ -4571,7 +4687,8 @@ app.put('/api/vocab/move/:id', (req, res) => {
     if (!userId) return;
         const id = req.params.id;
     const { category } = req.body;
-    db.prepare('UPDATE vocabulary SET category = ? WHERE id = ?').run(category, id);
+    const result = db.prepare('UPDATE vocabulary SET category = ? WHERE id = ? AND user_id = ?').run(category, id, userId);
+    if (result.changes === 0) return res.status(404).json({ error: 'Word not found' });
     res.json({ success: true, message: '迁移成功' });
   } catch (error) {
     res.status(500).json({ error: 'Database error' });
@@ -4583,7 +4700,8 @@ app.patch('/api/vocab/update_payload/:id', (req, res) => {
   try {
     const userId = requireVocabUserId(req, res);
     if (!userId) return;
-        db.prepare('UPDATE vocabulary SET payload = ? WHERE id = ?').run(JSON.stringify(req.body.payload), req.params.id);
+        const result = db.prepare('UPDATE vocabulary SET payload = ? WHERE id = ? AND user_id = ?').run(JSON.stringify(req.body.payload), req.params.id, userId);
+    if (result.changes === 0) return res.status(404).json({ error: 'Word not found' });
     res.json({ success: true });
   } catch (error) {
     res.status(500).json({ error: 'Database error' });
@@ -4597,8 +4715,9 @@ app.put('/api/vocab/update/:id', (req, res) => {
     if (!userId) return;
         const id = req.params.id;
     const { word, category, payload } = req.body;
-    db.prepare('UPDATE vocabulary SET word = ?, category = ?, payload = ? WHERE id = ?')
-      .run(word, category, JSON.stringify(payload || {}), id);
+    const result = db.prepare('UPDATE vocabulary SET word = ?, category = ?, payload = ? WHERE id = ? AND user_id = ?')
+      .run(word, category, JSON.stringify(payload || {}), id, userId);
+    if (result.changes === 0) return res.status(404).json({ error: 'Word not found' });
     res.json({ success: true, message: '迁移成功' });
   } catch (error) {
     console.error('Update vocab error:', error);
@@ -4614,7 +4733,7 @@ app.put('/api/vocab/review/:id', (req, res) => {
         const id = req.params.id;
     const { quality } = req.body;
 
-    const word = db.prepare('SELECT * FROM vocabulary WHERE id = ?').get(id);
+    const word = db.prepare('SELECT * FROM vocabulary WHERE id = ? AND user_id = ?').get(id, userId);
     if (!word) return res.status(404).json({ error: 'Word not found' });
 
     const calc = calculateNextReview(quality, word.repetitions, word.ease_factor, word.interval_days);
@@ -4624,11 +4743,12 @@ app.put('/api/vocab/review/:id', (req, res) => {
     const history = word.review_history ? JSON.parse(word.review_history) : [];
     history.push({ date: now, quality });
 
-    db.prepare(`
+    const result = db.prepare(`
       UPDATE vocabulary
       SET repetitions = ?, ease_factor = ?, interval_days = ?, next_review_date = ?, last_review_date = ?, review_history = ?
-      WHERE id = ?
-    `).run(calc.repetitions, calc.easeFactor, calc.interval, nextReview, now, JSON.stringify(history), id);
+      WHERE id = ? AND user_id = ?
+    `).run(calc.repetitions, calc.easeFactor, calc.interval, nextReview, now, JSON.stringify(history), id, userId);
+    if (result.changes === 0) return res.status(404).json({ error: 'Word not found' });
 
     res.json({ success: true, nextReviewDate: nextReview, interval: calc.interval, message: 'ok' });
   } catch (error) {
@@ -4644,23 +4764,23 @@ app.put('/api/vocab/manual-intervention/:id', (req, res) => {
         const id = req.params.id;
     const { action } = req.body;
     const now = Date.now();
-    let stmt;
+    let result = null;
 
     if (action === 'restart') {
-      stmt = db.prepare('UPDATE vocabulary SET repetitions = 0, interval_days = 0, ease_factor = 2.5, next_review_date = ? WHERE id = ?');
-      stmt.run(now, id);
+      result = db.prepare('UPDATE vocabulary SET repetitions = 0, interval_days = 0, ease_factor = 2.5, next_review_date = ? WHERE id = ? AND user_id = ?').run(now, id, userId);
     } else if (action === 'master') {
-      stmt = db.prepare('UPDATE vocabulary SET repetitions = 999, next_review_date = 4102444800000 WHERE id = ?');
-      stmt.run(id); // Set to year 2100
+      result = db.prepare('UPDATE vocabulary SET repetitions = 999, next_review_date = 4102444800000 WHERE id = ? AND user_id = ?').run(id, userId); // Set to year 2100
     } else if (action === 'step-forward') {
-      const w = db.prepare('SELECT interval_days FROM vocabulary WHERE id = ?').get(id);
+      const w = db.prepare('SELECT interval_days FROM vocabulary WHERE id = ? AND user_id = ?').get(id, userId);
+      if (!w) return res.status(404).json({ error: 'Word not found' });
       const nextDate = now + ((w.interval_days + 3) * 86400000);
-      stmt = db.prepare('UPDATE vocabulary SET next_review_date = ?, interval_days = interval_days + 3 WHERE id = ?');
-      stmt.run(nextDate, id);
+      result = db.prepare('UPDATE vocabulary SET next_review_date = ?, interval_days = interval_days + 3 WHERE id = ? AND user_id = ?').run(nextDate, id, userId);
     } else if (action === 'step-back') {
-      stmt = db.prepare('UPDATE vocabulary SET next_review_date = ?, interval_days = MAX(1, interval_days - 2) WHERE id = ?');
-      stmt.run(now, id);
+      result = db.prepare('UPDATE vocabulary SET next_review_date = ?, interval_days = MAX(1, interval_days - 2) WHERE id = ? AND user_id = ?').run(now, id, userId);
+    } else {
+      return res.status(400).json({ error: 'Invalid intervention action' });
     }
+    if (result.changes === 0) return res.status(404).json({ error: 'Word not found' });
     res.json({ success: true, message: 'Intervention applied' });
   } catch (error) {
     res.status(500).json({ error: 'Database error' });
@@ -4672,7 +4792,8 @@ app.delete('/api/vocab/:id', (req, res) => {
   try {
     const userId = requireVocabUserId(req, res);
     if (!userId) return;
-        db.prepare('DELETE FROM vocabulary WHERE id = ?').run(req.params.id);
+        const result = db.prepare('DELETE FROM vocabulary WHERE id = ? AND user_id = ?').run(req.params.id, userId);
+    if (result.changes === 0) return res.status(404).json({ error: 'Word not found' });
     res.json({ success: true });
   } catch (error) {
     res.status(500).json({ error: 'Database error' });
@@ -5493,7 +5614,13 @@ app.get('/api/dify/embed-session', async (req, res) => {
       webBaseUrl,
       appCode,
     });
-    return res.json(result);
+    return res.json({
+      ...result,
+      embedConfig: {
+        baseUrl: webBaseUrl.replace(/\/$/, ''),
+        appCode,
+      },
+    });
   } catch (err) {
     console.error('[embed-session] error:', err);
     const status = err.statusCode === 400 ? 400 : 500;
@@ -5938,7 +6065,7 @@ async function runBackgroundDifyDictEnrichmentJob({ cleanWord, dictType, directi
         db.prepare(`
           INSERT INTO dict_query_log (id, word, dict_type, direction, user_context, locale, is_success, response_payload, level, created_at, user_id)
           VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
-        `).run(crypto.randomUUID(), cleanWord, dictType || 'en_zh_bidirectional', direction, userContext, locale, JSON.stringify(parsedResult), level, Date.now(), userId);
+        `).run(crypto.randomUUID(), cleanWord, dictType || 'en_zh_bidirectional', direction, userContext, locale, JSON.stringify(compactDictResultForStorage(parsedResult)), level, Date.now(), userId);
 
         console.log(`[Dict Background] 深度职场解析完成并沉淀入库: "${cleanWord}" (${dictType})`);
         return parsedResult;
@@ -5950,6 +6077,29 @@ async function runBackgroundDifyDictEnrichmentJob({ cleanWord, dictType, directi
   } finally {
     if (timeoutId) clearTimeout(timeoutId);
   }
+}
+
+function compactDictResultForStorage(result) {
+  if (!result || typeof result !== 'object') return result;
+  const rawPayload = result.payload;
+  if (!rawPayload || typeof rawPayload !== 'object' || Array.isArray(rawPayload)) return result;
+  const strip = (obj) => {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
+    const copy = { ...obj };
+    delete copy.raw_markdown;
+    delete copy.cambridge_raw;
+    delete copy.dify_raw;
+    return copy;
+  };
+  const payload = { ...rawPayload };
+  delete payload.raw_markdown;
+  if (payload.cambridge_raw && typeof payload.cambridge_raw === 'object') {
+    payload.cambridge_raw = strip(payload.cambridge_raw);
+  }
+  if (payload.dify_raw && typeof payload.dify_raw === 'object') {
+    payload.dify_raw = strip(payload.dify_raw);
+  }
+  return { ...result, payload };
 }
 
 function hasEnZhDifyDisplayPayload(payload) {
@@ -5995,7 +6145,7 @@ function persistCambridgeWhenReady({ promise, cleanWord, dictType, direction, us
     db.prepare(`
       INSERT INTO dict_query_log (id, word, dict_type, direction, user_context, locale, is_success, response_payload, level, created_at, user_id)
       VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
-    `).run(crypto.randomUUID(), cleanWord, dictType, direction, userContext, locale, JSON.stringify(result), result.payload.level || null, Date.now(), userId);
+    `).run(crypto.randomUUID(), cleanWord, dictType, direction, userContext, locale, JSON.stringify(compactDictResultForStorage(result)), result.payload.level || null, Date.now(), userId);
   }).catch((error) => console.warn(`[Dict Query] Cambridge 后台持久化失败 (${cleanWord}):`, error.message));
 }
 
@@ -6786,12 +6936,17 @@ app.post('/api/vocab/generate-image/:id', async (req, res) => {
     // ??????????????????
     setImmediate(async () => {
       try {
-        const baseUrl = process.env.IMAGE_GEN_BASE_URL || 'https://apihub.agnes-ai.cn/v1';
-        const apiKey = process.env.IMAGE_GEN_API_KEY || 'sk-97VoIHRT895EXhp0fSJWhQUMjzzMUyPMQsgmYLgVB0XFymkp';
+        const baseUrl = process.env.IMAGE_GEN_BASE_URL || 'http://192.210.136.140:20128/v1';
+        const apiKey = String(process.env.IMAGE_GEN_API_KEY || '').trim();
         const models = (process.env.IMAGE_GEN_MODELS || '').split(',').map(s => s.trim()).filter(Boolean);
         if (models.length === 0) models.push(...DEFAULT_IMAGE_GEN_MODELS);
 
-        taskQueue.updateTask(task.id, { status: 'running', logs: ['开始调用 Agnes /v1/images/generations'] });
+        if (!apiKey) {
+          taskQueue.updateTask(task.id, { status: 'failed', error: '未配置生图服务 API Key (IMAGE_GEN_API_KEY)' });
+          return;
+        }
+
+        taskQueue.updateTask(task.id, { status: 'running', logs: ['开始调用 /v1/images/generations'] });
         console.log(`[generate-image] prompt: "${memoryAids.image_prompt}", models: [${models.join(', ')}]`);
 
         let imageUrl = '';
@@ -6817,19 +6972,21 @@ app.post('/api/vocab/generate-image/:id', async (req, res) => {
         }
 
         if (!imageUrl) {
-          const fallbackBase = process.env.IMAGE_GEN_FALLBACK_URL || 'https://9router.234124123.xyz/v1';
-          const fallbackKey = process.env.IMAGE_GEN_FALLBACK_API_KEY || 'sk-d2c5fb65e9516bbc-rd1lv9-762292df';
-          const fallbackModel = process.env.IMAGE_GEN_FALLBACK_MODEL || 'ag/gemini-3.1-flash-image';
-          taskQueue.updateTask(task.id, { logs: [`Agnes 全部失败，尝试备用生图: ${fallbackModel}`] });
-          const fallbackResult = await tryGenerateImageOnce(fallbackBase, fallbackKey, fallbackModel, memoryAids.image_prompt);
-          if (fallbackResult.ok) {
-            imageUrl = fallbackResult.imageUrl;
-            downloadUrl = fallbackResult.downloadUrl;
-            lastError = '';
-            taskQueue.updateTask(task.id, { logs: [`备用模型 ${fallbackModel} 成功`] });
-          } else {
-            lastError = fallbackResult.error;
-            taskQueue.updateTask(task.id, { logs: [`备用生图失败: ${lastError}`] });
+          const fallbackBase = String(process.env.IMAGE_GEN_FALLBACK_URL || '').trim();
+          const fallbackKey = String(process.env.IMAGE_GEN_FALLBACK_API_KEY || '').trim();
+          const fallbackModel = process.env.IMAGE_GEN_FALLBACK_MODEL || DEFAULT_IMAGE_GEN_MODELS[0];
+          if (fallbackBase && fallbackKey) {
+            taskQueue.updateTask(task.id, { logs: [`主生图模型失败，尝试备用生图: ${fallbackModel}`] });
+            const fallbackResult = await tryGenerateImageOnce(fallbackBase, fallbackKey, fallbackModel, memoryAids.image_prompt);
+            if (fallbackResult.ok) {
+              imageUrl = fallbackResult.imageUrl;
+              downloadUrl = fallbackResult.downloadUrl;
+              lastError = '';
+              taskQueue.updateTask(task.id, { logs: [`备用模型 ${fallbackModel} 成功`] });
+            } else {
+              lastError = fallbackResult.error;
+              taskQueue.updateTask(task.id, { logs: [`备用生图失败: ${lastError}`] });
+            }
           }
         }
 
@@ -10501,7 +10658,10 @@ app.post('/api/game-theory/prototypes', (req, res) => {
 // ??????????????????????????
 app.delete('/api/game-theory/prototypes/:id', (req, res) => {
   try {
-    db.prepare('DELETE FROM personal_prototypes WHERE id = ?').run(req.params.id);
+    const userId = req.auth?.userId || req.query.userId || req.body?.userId;
+    if (!userId) return res.status(400).json({ success: false, error: 'userId required' });
+    const result = db.prepare('DELETE FROM personal_prototypes WHERE id = ? AND user_id = ?').run(req.params.id, userId);
+    if (result.changes === 0) return res.status(404).json({ success: false, error: 'Prototype not found' });
     res.json({ success: true });
   } catch (error) {
     console.error(error);
@@ -10544,6 +10704,18 @@ async function handleEnglishWorkflow(req, res, runner, label) {
   }
 }
 
+function parsePlainTextWritingResult(text, taskType) {
+  const cleaned = String(text || '').trim();
+  if (!cleaned) return null;
+  if (taskType === 'business_writing') {
+    return { tone_evaluation: cleaned, compressed_text: '', skill_point: '', optimized_version: '' };
+  }
+  if (taskType === 'value_proposal') {
+    return { admin_flaws: cleaned, value_extraction: '', business_proposal: '', optimized_version: '' };
+  }
+  return { L1: cleaned, L2: '', L3: '', optimized_version: '' };
+}
+
 async function handleWriteGovernanceWorkflow(req, res) {
   const inputs = req.body?.inputs || {};
   const taskType = String(inputs.task_type || 'document_correction');
@@ -10563,6 +10735,8 @@ async function handleWriteGovernanceWorkflow(req, res) {
   const restInputs = { ...inputs };
   delete restInputs.knowledge_context;
   delete restInputs.knowledge_refs;
+  restInputs.additional_params = String(restInputs.additional_params ?? '');
+  restInputs.user_current_profile = String(restInputs.user_current_profile ?? '');
 
   console.log(`[公文批改] 正在启动深度公文批改与润色分析 (任务类型: ${taskType}, 通道: ${isStream ? '实时流式' : '标准报文'})...`);
 
@@ -10625,18 +10799,48 @@ async function handleWriteGovernanceWorkflow(req, res) {
         userId,
         responseMode: 'blocking',
       });
-      const raw = payload?.data?.outputs?.analysis_result
-        ?? payload?.data?.outputs?.result
-        ?? payload?.data?.outputs?.text
+      const outputs = payload?.data?.outputs && typeof payload.data.outputs === 'object'
+        ? payload.data.outputs
+        : {};
+      const raw = outputs.analysis_result
+        ?? outputs.result
+        ?? outputs.text
+        ?? outputs.output
+        ?? outputs.markdown
+        ?? outputs.review
+        ?? outputs.content
         ?? payload?.answer
         ?? '';
+      let parsed = null;
       if (raw) {
         const text = typeof raw === 'string' ? raw.replace(/^```json\s*/i, '').replace(/```$/i, '').trim() : JSON.stringify(raw);
-        let parsed = null;
         try {
           const m = text.match(/\{[\s\S]*\}/);
           if (m) parsed = JSON.parse(m[0]);
         } catch { parsed = null; }
+        if (!parsed && typeof raw === 'string' && text.length >= 40) {
+          parsed = parsePlainTextWritingResult(text, taskType);
+        }
+      } else if (
+        outputs.L1 || outputs.level_1 || outputs.L2 || outputs.level_2
+        || outputs.tone_evaluation || outputs.admin_flaws || outputs.optimized_version
+      ) {
+        parsed = outputs;
+      }
+      if (parsed) {
+        if (parsed.error && Array.isArray(parsed.missing_fields)) {
+          console.warn('[公文容灾] 上游 Dify 工作流模板变量未绑定或输入校验失败:', {
+            taskType,
+            upstreamError: parsed.error,
+            missingFields: parsed.missing_fields,
+            nextStep: parsed.next_step || '',
+          });
+          return res.status(502).json({
+            error: '公文批改工作流上游变量绑定异常，请联系管理员检查 Dify 工作流模板变量后重试',
+            upstreamError: String(parsed.error),
+            missingFields: parsed.missing_fields,
+          });
+        }
         const normalized = normalizeWritingResult(parsed, taskType);
         if (isMeaningfulWritingResult(normalized, taskType)) {
           appendKnowledgeTracesSafe(db, userId, injected.ids, { module: 'writing', action: 'analyzed' });
@@ -10650,6 +10854,11 @@ async function handleWriteGovernanceWorkflow(req, res) {
           });
         }
       }
+      console.warn('[公文容灾] 上游输出未通过规范校验:', {
+        taskType,
+        outputKeys: Object.keys(outputs),
+        rawPreview: String(typeof raw === 'string' ? raw : JSON.stringify(raw || '')).slice(0, 240),
+      });
       throw new Error('公文批改服务返回了空或未符合规范的结果');
     }
   } catch (error) {
@@ -10698,7 +10907,7 @@ app.post('/api/english/write-governance', (req, res) => handleWriteGovernanceWor
 app.post('/api/english/speech/prompter', (req, res) => handleEnglishWorkflow(req, res, englishWorkflowRunners.speechPrompter, 'Speech Prompter'));
 app.post('/api/english/speech/impromptu-exemplar', (req, res) => handleEnglishWorkflow(req, res, englishWorkflowRunners.speechPrompter, 'Impromptu Exemplar'));
 app.post('/api/english/speech/exemplar', (req, res) => handleEnglishWorkflow(req, res, englishWorkflowRunners.speechExemplar, 'Speech Exemplar'));
-app.post('/api/english/speech/evaluate-audio', speechAudioUpload.single('file'), async (req, res) => {
+app.post('/api/english/speech/evaluate-audio', speechAudioUpload.single('file'), bindAuthenticatedUser, async (req, res) => {
   try {
     const inputs = JSON.parse(req.body?.inputs || '{}');
     const payload = await uploadSpeechEvaluation({ inputs, userId: req.body?.userId || req.body?.user || 'default-user', file: req.file });
@@ -10766,7 +10975,10 @@ app.post('/api/game-theory/tactics', (req, res) => {
 // 删除手段（仅允许删除用户自定义的）
 app.delete('/api/game-theory/tactics/:id', (req, res) => {
   try {
-    db.prepare('DELETE FROM game_theory_tactics WHERE id = ? AND user_id != ?').run(req.params.id, 'system');
+    const userId = req.auth?.userId || req.query.userId || req.body?.userId;
+    if (!userId) return res.status(400).json({ success: false, error: 'userId required' });
+    const result = db.prepare('DELETE FROM game_theory_tactics WHERE id = ? AND user_id = ? AND user_id != ?').run(req.params.id, userId, 'system');
+    if (result.changes === 0) return res.status(404).json({ success: false, error: 'Tactic not found or protected' });
     res.json({ success: true });
   } catch (error) {
     console.error('[Tactics] DELETE error:', error);
@@ -10904,7 +11116,7 @@ app.post('/api/aesthetics/analyze', async (req, res) => {
   }
 });
 // 上传书籍/材料并提取驭人术知识点（PDF/TXT）
-app.post('/api/game-theory/upload-tactics-material', upload.single('file'), async (req, res) => {
+app.post('/api/game-theory/upload-tactics-material', upload.single('file'), bindAuthenticatedUser, async (req, res) => {
   try {
     const userId = req.body.userId || 'default-user';
     const file = req.file || req.files?.[0];
@@ -10950,7 +11162,7 @@ app.post('/api/game-theory/upload-tactics-material', upload.single('file'), asyn
   }
 });
 
-app.post('/api/game-theory/tactics/ingest-background', upload.single('file'), async (req, res) => {
+app.post('/api/game-theory/tactics/ingest-background', upload.single('file'), bindAuthenticatedUser, async (req, res) => {
   try {
     const userId = String(req.body.userId || 'default-user');
     const file = req.file || req.files?.[0];
@@ -11212,8 +11424,8 @@ const https = require('https');
 const http = require('http');
 
 function getTtsUpstreamUrls() {
-  const primary = process.env.TTS_API_URL || 'https://fet.234124123.xyz/v1/audio/speech';
-  const fallback = process.env.TTS_API_FALLBACK_URL || 'https://fet.234124123.xyz/v1/audio/speech';
+  const primary = process.env.TTS_API_URL || 'http://192.210.136.140:20128/v1/audio/speech';
+  const fallback = process.env.TTS_API_FALLBACK_URL || 'http://192.210.136.140:20128/v1/audio/speech';
   return [...new Set([primary, fallback].filter(Boolean))];
 }
 
@@ -11828,7 +12040,7 @@ app.post('/api/tts/speech', async (req, res) => {
       ttsLongLock = true;
 
       const taskQueue = require('./services/taskQueue');
-      const task = taskQueue.createTask('tts', `高保真音频合成 (${cleanInput.length}字符)`);
+      const task = taskQueue.createTask('tts', `高保真音频合成 (${cleanInput.length}字符)`, { userId: req.auth?.userId });
 
       // ?????????????? try/catch ???? res.json??????????????????????????
       try {
@@ -11906,7 +12118,7 @@ app.get('/api/tts/task/:id', (req, res) => {
   try {
     const taskQueue = require('./services/taskQueue');
     const task = taskQueue.getTask(req.params.id);
-    if (!task) {
+    if (!task || (task.userId && req.auth?.userId && task.userId !== req.auth.userId)) {
       return res.status(404).json({ success: false, error: '任务不存在或已过期' });
     }
 
@@ -11988,7 +12200,7 @@ app.get('/api/materials/youtube-setup-kit.zip', (req, res) => {
   }
 });
 
-app.post('/api/materials/youtube-config', upload.single('cookies'), async (req, res) => {
+app.post('/api/materials/youtube-config', upload.single('cookies'), bindAuthenticatedUser, requireAdminUser, async (req, res) => {
   try {
     const {
       saveConfig,
@@ -12045,6 +12257,15 @@ app.post('/api/materials/fetch-url', async (req, res) => {
     try {
       result = await fetchAndExtractWebArticle(url);
     } catch (htmlError) {
+      if (htmlError?.code === 'INVALID_URL' || htmlError?.statusCode === 400) {
+        return res.status(400).json({ success: false, error: htmlError.message });
+      }
+      if (htmlError?.code === 'ANTI_BOT_BLOCKED') {
+        return res.status(502).json({ success: false, code: 'ANTI_BOT_BLOCKED', error: htmlError.message });
+      }
+      if (htmlError?.skipFallback) {
+        throw htmlError;
+      }
       console.warn('[Fetch URL] HTML extraction failed, falling back to Markdown:', htmlError.message);
       const { fetchUrlContent } = require('./services/webFetcher');
       const fallback = await fetchUrlContent(url);
@@ -12052,6 +12273,12 @@ app.post('/api/materials/fetch-url', async (req, res) => {
     }
     res.json({ title: result.title, markdown: result.markdown });
   } catch (error) {
+    if (error?.code === 'INVALID_URL' || error?.statusCode === 400) {
+      return res.status(400).json({ success: false, error: error.message });
+    }
+    if (error?.code === 'ANTI_BOT_BLOCKED') {
+      return res.status(502).json({ success: false, code: 'ANTI_BOT_BLOCKED', error: error.message });
+    }
     console.error('[Fetch URL Error]:', error);
     res.status(500).json({ success: false, error: error.message });
   }
@@ -12063,16 +12290,31 @@ app.post('/api/materials/fetch-url', async (req, res) => {
 
 
 // ??????????????? API
-app.post('/api/materials/upload-chunk', upload.single('chunk'), async (req, res) => {
+app.post('/api/materials/upload-chunk', upload.single('chunk'), bindAuthenticatedUser, async (req, res) => {
   try {
     const { uploadId, chunkIndex } = req.body;
     const file = req.file || req.files?.[0];
 
     if (!uploadId || chunkIndex === undefined || !file) {
+      if (file?.path) { try { fs.unlinkSync(file.path); } catch (_) {} }
       return res.status(400).json({ success: false, error: '缺少必要参数: uploadId, chunkIndex 或 chunk' });
     }
+    if (!/^[a-zA-Z0-9_-]{1,80}$/.test(String(uploadId))) {
+      if (file?.path) { try { fs.unlinkSync(file.path); } catch (_) {} }
+      return res.status(400).json({ success: false, error: '非法参数: uploadId' });
+    }
+    const chunkIdxStr = String(chunkIndex);
+    const chunkIdxNum = Number(chunkIdxStr);
+    if (!/^\d+$/.test(chunkIdxStr) || !Number.isInteger(chunkIdxNum) || chunkIdxNum < 0 || chunkIdxNum > 10000) {
+      if (file?.path) { try { fs.unlinkSync(file.path); } catch (_) {} }
+      return res.status(400).json({ success: false, error: '非法参数: chunkIndex' });
+    }
 
-    const sessionDir = path.join(chunkDir, uploadId);
+    const sessionDir = path.resolve(chunkDir, String(uploadId));
+    if (!sessionDir.startsWith(path.resolve(chunkDir) + path.sep)) {
+      if (file?.path) { try { fs.unlinkSync(file.path); } catch (_) {} }
+      return res.status(400).json({ success: false, error: '非法目录路径' });
+    }
     if (!fs.existsSync(sessionDir)) {
       fs.mkdirSync(sessionDir, { recursive: true });
     }
@@ -12103,20 +12345,29 @@ app.post('/api/materials/merge-chunks', async (req, res) => {
     if (!uploadId || !fileName || !totalChunks) {
       return res.status(400).json({ success: false, error: '缺少必要参数: uploadId, fileName 或 totalChunks' });
     }
-
-    const sessionDir = path.join(chunkDir, uploadId);
-    if (!fs.existsSync(sessionDir)) {
-    return res.status(400).json({ success: false, error: '未接收到有效文件数据' });
+    if (!/^[a-zA-Z0-9_-]{1,80}$/.test(String(uploadId))) {
+      return res.status(400).json({ success: false, error: '非法参数: uploadId' });
+    }
+    const parsedTotalChunks = Number(totalChunks);
+    if (!Number.isInteger(parsedTotalChunks) || parsedTotalChunks < 1 || parsedTotalChunks > 10000) {
+      return res.status(400).json({ success: false, error: '非法参数: totalChunks' });
     }
 
-    // ??????????????????????????????????????
-    const safeFileName = fileName.replace(/[\\\/]/g, '_');
+    const sessionDir = path.resolve(chunkDir, String(uploadId));
+    if (!sessionDir.startsWith(path.resolve(chunkDir) + path.sep) || !fs.existsSync(sessionDir)) {
+      return res.status(400).json({ success: false, error: '未接收到有效文件数据' });
+    }
+
+    const safeFileName = sanitizeUploadFileName(fileName, 'video.mp4');
     const finalFileName = `${uploadId}_${safeFileName}`;
-    const finalFilePath = path.join(uploadDir, finalFileName);
+    const finalFilePath = path.resolve(uploadDir, finalFileName);
+    if (!finalFilePath.startsWith(path.resolve(uploadDir) + path.sep)) {
+      return res.status(400).json({ success: false, error: '非法目标文件路径' });
+    }
 
     // ??? appendFileSync ?????????
     fs.writeFileSync(finalFilePath, ''); // 创建或清空文件
-    for (let i = 0; i < totalChunks; i++) {
+    for (let i = 0; i < parsedTotalChunks; i++) {
       const chunkPath = path.join(sessionDir, String(i));
       if (!fs.existsSync(chunkPath)) {
         return res.status(400).json({ success: false, error: `合并失败: 缺少第 ${i} 块分片` });
@@ -12160,7 +12411,7 @@ app.post('/api/materials/merge-chunks', async (req, res) => {
 });
 
 // ?????????????????????????????
-app.post('/api/materials/upload-direct', upload.single('video'), (req, res) => {
+app.post('/api/materials/upload-direct', upload.single('video'), bindAuthenticatedUser, (req, res) => {
   try {
     const file = req.file || req.files?.[0];
     if (!file) {
@@ -12190,7 +12441,7 @@ app.post('/api/materials/upload-direct', upload.single('video'), (req, res) => {
   }
 });
 
-app.post('/api/materials/fetch-video', upload.single('video'), async (req, res) => {
+app.post('/api/materials/fetch-video', upload.single('video'), bindAuthenticatedUser, async (req, res) => {
   try {
     const { url, language = 'auto', subtitle = '' } = req.body;
     const file = req.file || req.files?.[0];
@@ -12449,7 +12700,7 @@ async function callPolishLLM(rawText) {
   return polishedText || String(rawText || '').trim();
 }
 
-app.post('/api/audio/transcriptions', upload.any(), async (req, res) => {
+app.post('/api/audio/transcriptions', upload.any(), bindAuthenticatedUser, async (req, res) => {
   let fileObj = null;
   let tempFilePath = null;
 
@@ -12464,22 +12715,32 @@ app.post('/api/audio/transcriptions', upload.any(), async (req, res) => {
 
     const bodyFileUrl = req.body && (req.body.file_url || req.body.fileUrl);
     if (bodyFileUrl) {
-      const fileName = req.body.file_name || req.body.fileName || 'audio.mp3';
-      tempFilePath = require('path').join(require('os').tmpdir(), `stt-${Date.now()}-${fileName}`);
+      const fileName = sanitizeUploadFileName(req.body.file_name || req.body.fileName || 'audio.mp3', 'audio.mp3');
+      tempFilePath = path.join(require('os').tmpdir(), `stt-${Date.now()}-${fileName}`);
 
-      // 将 Dify 内部主机名替换为公网可访问域名
+      // 将 Dify 内部主机名替换为公网可访问域名，并严格校验同源防止 SSRF 与密钥泄露
       const difyBase = process.env.DIFY_API_BASE_URL || 'https://dify.234124123.xyz/v1';
       const difyOrigin = new URL(difyBase).origin;
-      let targetUrl = bodyFileUrl
+      let targetUrl = String(bodyFileUrl).trim()
         .replace(/^http:\/\/api:\d+/, difyOrigin)
         .replace(/^http:\/\/localhost:\d+/, difyOrigin);
       if (targetUrl.startsWith('/')) {
         targetUrl = difyOrigin + targetUrl;
       }
+      let parsedTargetUrl;
+      try {
+        parsedTargetUrl = new URL(targetUrl);
+      } catch {
+        return res.status(400).json({ error: '无效的音频文件地址' });
+      }
+      if ((parsedTargetUrl.protocol !== 'http:' && parsedTargetUrl.protocol !== 'https:') || parsedTargetUrl.origin !== difyOrigin) {
+        return res.status(400).json({ error: '仅允许从受信任的 Dify 服务下载音频文件' });
+      }
 
-      console.log('[STT URL] 正在从 Dify 下载音频文件:', targetUrl);
-      const dlRes = await fetch(targetUrl, {
-        headers: { 'Authorization': `Bearer ${sttApiKey}` }
+      console.log('[STT URL] 正在从 Dify 下载音频文件:', parsedTargetUrl.toString());
+      const dlRes = await fetch(parsedTargetUrl.toString(), {
+        headers: { 'Authorization': `Bearer ${sttApiKey}` },
+        redirect: 'error',
       });
       if (!dlRes.ok) {
         throw new Error(`Dify 文件下载失败: HTTP ${dlRes.status}`);

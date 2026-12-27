@@ -1,4 +1,4 @@
-const { chatCompletions, extractAssistantContent } = require('./openaiCompatLlm');
+const { chatCompletions, extractAssistantContent, getLlmModels } = require('./openaiCompatLlm');
 
 const SYSTEM_PROMPT = `你是通用网页正文提取器。
 只从输入 Markdown 中提取原文正文，保留标题、副标题、作者、日期、正文小标题、段落、引用和正文列表。
@@ -39,7 +39,7 @@ async function cleanWebArticleMarkdown(markdown, { callLlm = defaultCallLlm } = 
       systemPrompt: SYSTEM_PROMPT,
       userPrompt: `【网页 Markdown】\n${source}`,
       temperature: 0,
-      models: ['mart-paid'],
+      models: getLlmModels(),
     });
     return isSafeCleanedResult(source, cleaned) ? String(cleaned).trim() : source;
   } catch (error) {

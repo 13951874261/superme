@@ -1,27 +1,31 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, lazy, Suspense } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import Sidebar from './components/Sidebar';
-import MainContent from './components/MainContent';
 import TextHighlighter from './components/TextHighlighter';
-import RightPanel from './components/RightPanel';
-import GlobalTaskCenter from './components/GlobalTaskCenter';
 import { getTodayDateDot } from './utils/date';
 import { EnglishProvider, useEnglishContext, useThemeMastery } from './components/modules/english/context/EnglishContext';
 import { TaskProvider } from './components/TaskContext';
 import { playError } from './utils/soundEffects';
-import CyberneticLockModal from './components/CyberneticLockModal';
 import { GLOBAL_SPRING } from './utils/motion';
 import LoginPage from './components/LoginPage';
 import { getSession, logout } from './services/authAPI';
 import { AUTH_REQUIRED_EVENT } from './services/dailyCronAPI';
 import BackgroundOverlay from './components/BackgroundOverlay';
 import { HelpCircle, X } from 'lucide-react';
-import GlobalSettingsPanel from './components/GlobalSettingsPanel';
 import { ToastProvider } from './components/Toast';
 import { NearHandoffHost } from './components/NearHandoffNotice';
 import { AnchoredOverlayHost } from './components/overlays/AnchoredOverlayHost';
-import BiweeklyReviewModal from './components/modules/BiweeklyReviewModal';
 import { useBiweeklyReviewTrigger } from './hooks/useBiweeklyReviewTrigger';
+
+const Sidebar = lazy(() => import('./components/Sidebar'));
+const MainContent = lazy(() => import('./components/MainContent'));
+const RightPanel = lazy(() => import('./components/RightPanel'));
+const GlobalTaskCenter = lazy(() => import('./components/GlobalTaskCenter'));
+const CyberneticLockModal = lazy(() => import('./components/CyberneticLockModal'));
+const GlobalSettingsPanel = lazy(() => import('./components/GlobalSettingsPanel'));
+const BiweeklyReviewModal = lazy(() => import('./components/modules/BiweeklyReviewModal'));
+
+let initialSessionPromise: ReturnType<typeof getSession> | null =
+  typeof window !== 'undefined' ? getSession() : null;
 import {
   loadDifyChatbotEmbed,
   prepareDifyAssistantIframe, refreshDifyChatbotContext,
@@ -30,6 +34,7 @@ import {
 } from './utils/difyChatbot';
 import {
   getAppUserId,
+  readStoredAppUserId,
   initializeAuthenticatedUserSession,
   isProfileStale,
   loadUserProfileFromServer,
@@ -182,7 +187,7 @@ function AppContent({ currentUserId, onLogout }: AppContentProps) {
     return () => window.removeEventListener('global-settings-changed', handleSettingsChange);
   }, []);
 
-  const isLocked = !!pendingSentenceDebt || shouldForceModal;
+  const isLocked = isInterceptorEnabled && (!!pendingSentenceDebt || shouldForceModal);
 
   // 当触发控制论强制锁定且当前不在英语引擎时，强行重定向至英语引擎
   // 如果是因为债务被锁定，还要确保切回 vocab tab
@@ -397,11 +402,13 @@ function AppContent({ currentUserId, onLogout }: AppContentProps) {
 
 export default function App() {
   const [isAuthenticated, setIsAuthenticated] = useState<boolean | null>(null);
-  const [userId, setUserId] = useState(() => getAppUserId());
+  const [userId, setUserId] = useState(() => readStoredAppUserId());
 
   useEffect(() => {
     let cancelled = false;
-    void getSession().then(async (session) => {
+    const sessionReq = initialSessionPromise ?? getSession();
+    initialSessionPromise = null;
+    void sessionReq.then(async (session) => {
       if (session) {
         await initializeAuthenticatedUserSession(session.userId);
         if (cancelled) return;
@@ -433,7 +440,13 @@ export default function App() {
     setIsAuthenticated(false);
   }, []);
 
-  if (isAuthenticated === null) return null;
+  if (isAuthenticated === null) {
+    return (
+      <div className="w-screen h-screen bg-canvas flex items-center justify-center">
+        <div className="text-xs font-medium tracking-widest text-zinc-400">正在验证会话…</div>
+      </div>
+    );
+  }
 
   return (
     <AnimatePresence mode="wait">
@@ -443,7 +456,15 @@ export default function App() {
         <React.Fragment key={`app-shell-${userId}`}>
           <EnglishProvider>
             <TaskProvider>
-              <AppContent currentUserId={userId} onLogout={handleLogout} />
+              <Suspense
+                fallback={(
+                  <div className="w-screen h-screen bg-canvas flex items-center justify-center">
+                    <div className="text-xs font-medium tracking-widest text-zinc-400">正在加载工作台…</div>
+                  </div>
+                )}
+              >
+                <AppContent currentUserId={userId} onLogout={handleLogout} />
+              </Suspense>
             </TaskProvider>
           </EnglishProvider>
         </React.Fragment>

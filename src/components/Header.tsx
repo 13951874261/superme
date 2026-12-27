@@ -138,21 +138,21 @@ function HeaderComponent() {
   };
 
   return (
-    <header className="w-full max-w-[1400px] mx-auto px-4 md:px-6 py-2 relative z-50">
+    <header className="@container w-full max-w-[1400px] mx-auto px-4 md:px-6 py-2 relative z-50">
       <div className="grid grid-cols-12 items-center gap-3 md:gap-4 px-3 py-2.5 md:px-4 md:py-3 rounded-xl border border-slate-200/50 bg-white/85 backdrop-blur-xl shadow-[0_10px_24px_-12px_rgba(0,0,0,0.02)]">
         
         {/* 1. 左侧：品牌与叙事区 */}
-        <div className="col-span-12 xl:col-span-3 flex flex-col justify-center min-w-0">
-          <h1 className="text-xl md:text-2xl font-black text-slate-800 tracking-tight flex items-center gap-1.5 leading-tight">
+        <div className="col-span-12 @[1060px]:col-span-3 flex flex-col justify-center min-w-0">
+          <h1 className="text-xl md:text-2xl font-black text-slate-800 tracking-tight flex items-center gap-1.5 leading-tight whitespace-nowrap">
             B·AI <span className="font-normal text-slate-700 text-lg md:text-xl">高管数字练习场</span>
           </h1>
-          <p className="text-[10px] text-slate-400 leading-snug mt-0.5 max-w-[40ch] truncate xl:whitespace-normal">
+          <p className="text-[10px] text-slate-400 leading-snug mt-0.5 max-w-[40ch] truncate @[1060px]:whitespace-normal">
             AI 做专业，你做领导；AI 做事务，你做人心；AI 做逻辑，你做格局。
           </p>
         </div>
 
         {/* 2. 中间：微操作台 */}
-        <div className="col-span-12 xl:col-span-6 flex items-center justify-center gap-2 xl:gap-3 flex-wrap xl:flex-nowrap">
+        <div className="col-span-12 @[1060px]:col-span-6 flex items-center justify-center gap-2 @[1060px]:gap-3 flex-wrap @[1060px]:flex-nowrap">
           {/* 专注模式 */}
           <button className="h-8 px-3 rounded-full border border-slate-100 bg-white shadow-sm hover:shadow-md transition-all flex items-center gap-2 text-xs font-medium text-slate-600 whitespace-nowrap flex-shrink-0">
             <span className="relative flex h-2 w-2">
@@ -299,38 +299,44 @@ function HeaderComponent() {
         </div>
 
         {/* 3. 右侧：步进器演变轴 */}
-        <div className="col-span-12 xl:col-span-3 flex flex-col gap-1 xl:pl-4 xl:border-l xl:border-slate-100">
+        <div className="col-span-12 @[1060px]:col-span-3 flex flex-col gap-1.5 @[1060px]:pl-4 @[1060px]:border-l @[1060px]:border-slate-100 min-w-0">
           <div className="flex justify-between items-center text-[10px] text-slate-400 font-mono tracking-wider">
             <span>EVOLUTION</span>
             <span className="text-[10px] font-bold text-slate-800 bg-slate-100 px-1.5 py-0.5 rounded-md">{careerPath.progress}%</span>
           </div>
           
-          {/* 进度条轨道容器：固定高度，确保圆点垂直居中 */}
-          <div className="relative h-7">
-            {/* 进度背景条：跨越三个节点 */}
-            <div className="absolute left-0 right-0 top-1/2 -translate-y-1/2 h-1 bg-slate-100 rounded-full z-0">
+          {/* 进度条与节点流式布局，避免圆点/进度条/标签重叠 */}
+          <div className="relative pt-1 pb-0.5">
+            {/* 进度背景条：与节点圆点中心水平对齐 (pt-1 + h-4/2 = 12px) */}
+            <div className="absolute left-3 right-3 top-[10px] h-1 bg-slate-100 rounded-full z-0">
               <div className="h-full bg-gradient-to-r from-[var(--color-brand-light)] to-[var(--color-accent)] rounded-full transition-all duration-1000 ease-out" style={{ width: `${careerPath.progress}%` }}></div>
             </div>
 
             {/* 节点轨道：均匀分布 */}
-            <div className="absolute left-0 right-0 top-1/2 -translate-y-1/2 flex justify-between items-start z-10 px-1">
-              <div className="flex flex-col items-center max-w-[32%] min-w-0 -mt-1">
-                <div className="w-3 h-3 rounded-full bg-slate-500 border-2 border-white shadow-sm"></div>
+            <div className="relative z-10 flex justify-between items-start px-1">
+              <div className="flex flex-col items-center max-w-[32%] min-w-0">
+                <div className="h-4 flex items-center justify-center">
+                  <div className="w-3 h-3 rounded-full bg-slate-500 border-2 border-white shadow-sm"></div>
+                </div>
                 <span className="text-[9px] text-slate-400 font-mono leading-none mt-1">既往</span>
                 <span className="text-[10px] font-semibold text-slate-600 mt-0.5 truncate max-w-full" title={careerPath.history}>{careerNodeLabel(careerPath.history)}</span>
               </div>
 
-              <div className="flex flex-col items-center max-w-[32%] min-w-0 -mt-1">
-                <div className="w-4 h-4 rounded-full bg-[var(--color-accent)] border-2 border-white shadow-md flex items-center justify-center relative">
-                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[var(--color-accent)] opacity-75"></span>
-                  <div className="w-1.5 h-1.5 rounded-full bg-white relative z-20"></div>
+              <div className="flex flex-col items-center max-w-[32%] min-w-0">
+                <div className="h-4 flex items-center justify-center">
+                  <div className="w-4 h-4 rounded-full bg-[var(--color-accent)] border-2 border-white shadow-md flex items-center justify-center relative">
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[var(--color-accent)] opacity-75"></span>
+                    <div className="w-1.5 h-1.5 rounded-full bg-white relative z-20"></div>
+                  </div>
                 </div>
                 <span className="text-[9px] text-[var(--color-accent)] font-bold font-mono leading-none mt-1">现职</span>
                 <span className="text-[10px] font-bold text-slate-800 mt-0.5 truncate max-w-full" title={careerPath.current}>{careerNodeLabel(careerPath.current)}</span>
               </div>
 
-              <div className="flex flex-col items-center max-w-[32%] min-w-0 -mt-1 opacity-55">
-                <div className="w-3 h-3 rounded-full bg-slate-200 border-2 border-white shadow-sm"></div>
+              <div className="flex flex-col items-center max-w-[32%] min-w-0 opacity-55">
+                <div className="h-4 flex items-center justify-center">
+                  <div className="w-3 h-3 rounded-full bg-slate-200 border-2 border-white shadow-sm"></div>
+                </div>
                 <span className="text-[9px] text-slate-400 font-mono leading-none mt-1">目标</span>
                 <span className="text-[10px] font-semibold text-slate-500 mt-0.5 truncate max-w-full" title={careerPath.target}>{careerNodeLabel(careerPath.target)}</span>
               </div>

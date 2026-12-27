@@ -586,61 +586,76 @@ function dictionaryPayloadMatchesWord(payload, word) {
   return !headword || headword === normalize(word);
 }
 
+function stripRecursiveDictFields(obj) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
+  const copy = { ...obj };
+  delete copy.cambridge_raw;
+  delete copy.dify_raw;
+  delete copy.raw_markdown;
+  return copy;
+}
+
+function compactCambridgeForMerge(cambridge) {
+  return stripRecursiveDictFields(cambridge);
+}
+
 function mergeCambridgeWithDify(cambridge, dify = {}, options = {}) {
+  const cleanCambridge = compactCambridgeForMerge(cambridge);
+  const cleanDify = stripRecursiveDictFields(dify);
   const mode = options.mode
-    || (cambridge?.edition === 'english' ? 'en_en' : 'en_zh');
+    || (cleanCambridge?.edition === 'english' ? 'en_en' : 'en_zh');
   const cambridgeValues = Object.fromEntries(
-    Object.entries(cambridge || {}).filter(([, value]) => (
+    Object.entries(cleanCambridge || {}).filter(([, value]) => (
       value !== '' && value != null && (!Array.isArray(value) || value.length > 0)
     ))
   );
   const cambridgeMeanings = new Set([
-    normalizeComparable(cambridge.translation_main),
-    normalizeComparable(cambridge.meaning_zh),
-    ...(cambridge.senses || []).map((s) => normalizeComparable(s.translation_zh)),
-    ...(cambridge.other_meanings || []).map((m) => normalizeComparable(m.meaning)),
+    normalizeComparable(cleanCambridge.translation_main),
+    normalizeComparable(cleanCambridge.meaning_zh),
+    ...(cleanCambridge.senses || []).map((s) => normalizeComparable(s.translation_zh)),
+    ...(cleanCambridge.other_meanings || []).map((m) => normalizeComparable(m.meaning)),
   ].filter(Boolean));
 
-  const filteredDifyOtherMeanings = (Array.isArray(dify.other_meanings) ? dify.other_meanings : []).filter((item) => {
+  const filteredDifyOtherMeanings = (Array.isArray(cleanDify.other_meanings) ? cleanDify.other_meanings : []).filter((item) => {
     const norm = normalizeComparable(item.meaning || item.meaning_zh || item.meaning_en);
     return norm && !cambridgeMeanings.has(norm);
   });
 
   const enrichment = {
     collocations: unique(
-      (Array.isArray(dify.collocations) ? dify.collocations : [])
-        .filter((item) => item && !isInstantTemplateCollocation(item, cambridge.headword || dify.headword)),
+      (Array.isArray(cleanDify.collocations) ? cleanDify.collocations : [])
+        .filter((item) => item && !isInstantTemplateCollocation(item, cleanCambridge.headword || cleanDify.headword)),
       (item) => normalizeComparable(item)
     ),
     synonyms: unique(
-      (Array.isArray(dify.synonyms) ? dify.synonyms : []).filter(Boolean),
+      (Array.isArray(cleanDify.synonyms) ? cleanDify.synonyms : []).filter(Boolean),
       (item) => normalizeComparable(item)
     ),
     antonyms: unique(
-      (Array.isArray(dify.antonyms) ? dify.antonyms : []).filter(Boolean),
+      (Array.isArray(cleanDify.antonyms) ? cleanDify.antonyms : []).filter(Boolean),
       (item) => normalizeComparable(item)
     ),
   };
 
   if (mode === 'en_en') {
-    const definitionsEn = (Array.isArray(cambridge.definitions_en) && cambridge.definitions_en.length)
-      ? cambridge.definitions_en
-      : (Array.isArray(dify.definitions_en) ? dify.definitions_en : []);
+    const definitionsEn = (Array.isArray(cleanCambridge.definitions_en) && cleanCambridge.definitions_en.length)
+      ? cleanCambridge.definitions_en
+      : (Array.isArray(cleanDify.definitions_en) ? cleanDify.definitions_en : []);
     const mergedEn = {
-      ...dify,
+      ...cleanDify,
       ...cambridgeValues,
       edition: 'english',
       meaning_zh: '',
-      translation_main: definitionsEn[0] || cambridge.translation_main || '',
+      translation_main: definitionsEn[0] || cleanCambridge.translation_main || '',
       definitions_en: definitionsEn,
       business_notes: '',
       scenarios: [],
-      example_sentences: sanitizeExampleSentences(cambridge.example_sentences || []),
-      other_meanings: cambridge.other_meanings || [],
+      example_sentences: sanitizeExampleSentences(cleanCambridge.example_sentences || []),
+      other_meanings: cleanCambridge.other_meanings || [],
       ...enrichment,
-      idioms: cambridge.idioms || [],
-      cambridge_raw: cambridge,
-      dify_raw: dify,
+      idioms: cleanCambridge.idioms || [],
+      cambridge_raw: cleanCambridge,
+      dify_raw: cleanDify,
       field_sources: {},
     };
     for (const key of Object.keys(mergedEn)) {
@@ -659,20 +674,20 @@ function mergeCambridgeWithDify(cambridge, dify = {}, options = {}) {
   }
 
   const merged = {
-    ...dify,
+    ...cleanDify,
     ...cambridgeValues,
-    direction_resolved: dify.direction_resolved || 'en_to_zh',
+    direction_resolved: cleanDify.direction_resolved || 'en_to_zh',
     // 仅展示 Cambridge 例句，不使用 Dify 补充例句；并消毒元数据残片
-    example_sentences: sanitizeExampleSentences(cambridge.example_sentences || []),
+    example_sentences: sanitizeExampleSentences(cleanCambridge.example_sentences || []),
     other_meanings: unique(
-      [...(cambridge.other_meanings || []), ...filteredDifyOtherMeanings],
+      [...(cleanCambridge.other_meanings || []), ...filteredDifyOtherMeanings],
       (item) => normalizeComparable(item.meaning || item.meaning_zh || item.meaning_en)
     ),
     // 搭配 / 同义 / 反义：仅 Dify 工作流（剔除 instant 模板假数据）
     ...enrichment,
-    idioms: cambridge.idioms || [],
-    cambridge_raw: cambridge,
-    dify_raw: dify,
+    idioms: cleanCambridge.idioms || [],
+    cambridge_raw: cleanCambridge,
+    dify_raw: cleanDify,
     field_sources: {},
   };
   for (const key of Object.keys(merged)) {
@@ -707,6 +722,8 @@ module.exports = {
   isInstantTemplateCollocation,
   dictionaryPayloadMatchesWord,
   parseCambridgeMarkdown,
+  stripRecursiveDictFields,
+  compactCambridgeForMerge,
   mergeCambridgeWithDify,
   fetchCambridgeEntry,
   resolveCambridgeEdition,

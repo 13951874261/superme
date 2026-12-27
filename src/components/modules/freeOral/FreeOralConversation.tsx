@@ -91,9 +91,30 @@ export default function FreeOralConversation({ userId, active = true }: FreeOral
     [candidates, selected],
   );
 
-  const syncSummary = (session: FreeOralSession) => {
-    setSessions((items) => [session, ...items.filter((item) => item.id !== session.id)]);
-    setCurrent((value) => value?.id === session.id ? { ...value, ...session } : value);
+  const syncSummary = (session: FreeOralSession, fallbackCount?: number) => {
+    setSessions((items) => {
+      const existing = items.find((item) => item.id === session.id);
+      const nextCount = typeof session.messageCount === 'number'
+        ? session.messageCount
+        : (typeof fallbackCount === 'number' ? fallbackCount : existing?.messageCount);
+      const merged: FreeOralSession = {
+        ...existing,
+        ...session,
+        ...(typeof nextCount === 'number' ? { messageCount: nextCount } : {}),
+      };
+      return [merged, ...items.filter((item) => item.id !== session.id)];
+    });
+    setCurrent((value) => {
+      if (value?.id !== session.id) return value;
+      const nextCount = typeof session.messageCount === 'number'
+        ? session.messageCount
+        : (typeof fallbackCount === 'number' ? fallbackCount : value.messageCount);
+      return {
+        ...value,
+        ...session,
+        ...(typeof nextCount === 'number' ? { messageCount: nextCount } : {}),
+      };
+    });
   };
 
   const createSession = async () => {
@@ -244,7 +265,11 @@ export default function FreeOralConversation({ userId, active = true }: FreeOral
           createdAt: Date.now(),
         };
         const saved = await saveMessage(session, message);
-        setMessages((items) => [...items, saved]);
+        setMessages((items) => {
+          const next = [...items, saved];
+          syncSummary(session, next.length);
+          return next;
+        });
         setStatus('主题已更新，后续 Dify 对话将围绕该主题展开');
       } catch (reason) {
         setError(reason instanceof Error ? reason.message : '主题更新失败');
@@ -278,11 +303,13 @@ export default function FreeOralConversation({ userId, active = true }: FreeOral
         method: 'POST',
         body: JSON.stringify({ userId, clientMessageId, content: text }),
       });
-      setMessages((items) => [
-        ...items.map((item) => item.clientMessageId === clientMessageId || item.id === clientMessageId ? result.userMessage : item),
-        ...(items.some((item) => item.id === result.assistantMessage.id) ? [] : [result.assistantMessage]),
-      ]);
-      syncSummary(result.session);
+      const nextMessages = [
+        ...messages.map((item) => item.clientMessageId === clientMessageId || item.id === clientMessageId ? result.userMessage : item),
+        ...(messages.some((item) => item.clientMessageId === clientMessageId || item.id === clientMessageId) ? [] : [result.userMessage]),
+        ...(messages.some((item) => item.id === result.assistantMessage.id) ? [] : [result.assistantMessage]),
+      ];
+      setMessages(nextMessages);
+      syncSummary(result.session, nextMessages.length);
       setStatus(result.recovered ? '旧会话上下文已根据最近 6 轮恢复' : '回复完成');
     } catch (reason) {
       setMessages((items) => items.map((item) => item.id === clientMessageId ? { ...item, status: 'failed' } : item));

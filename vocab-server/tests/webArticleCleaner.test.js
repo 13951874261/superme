@@ -26,7 +26,7 @@ Subscribe now`;
   });
 
   assert.equal(request.temperature, 0);
-  assert.deepEqual(request.models, ['mart-paid']);
+  assert.deepEqual(request.models, ['mart_cursor']);
   assert.match(request.systemPrompt, /不得摘要、翻译、改写、补写/);
   assert.match(request.userPrompt, /Skip to Main Content/);
   assert.match(cleaned, /significant policy shift/);

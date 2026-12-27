@@ -132,7 +132,7 @@ function MainContentComponent({
     <main id="main-content" className={`flex-1 flex flex-col h-screen overflow-y-auto relative scroll-smooth font-sans transition-colors duration-300 transform-gpu ${bgEnabled ? 'bg-transparent' : 'bg-[#F8F9FA]'}`}>
       <Header />
       
-      <div className="px-4 md:px-6 lg:px-8 mx-auto w-full max-w-[1600px] pt-2 pb-16 flex flex-col min-h-full">
+      <div className="px-4 md:px-6 lg:px-8 mx-auto w-full max-w-[1600px] pt-2 pb-24 flex flex-col min-h-full">
         
         {/* 顶部 Tab 导航 (The Execution 调度器) */}
         <div className="mb-3 flex flex-wrap justify-between gap-1.5 border-b border-slate-200/60 pb-2">

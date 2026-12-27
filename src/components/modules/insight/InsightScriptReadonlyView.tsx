@@ -1,5 +1,6 @@
 import React from 'react';
 import type { ScriptWorkshopDraft } from '../GameTheory/ScriptWorkshopTypes';
+import MarkdownRenderer from '../../MarkdownRenderer';
 
 type Props = {
   draft: ScriptWorkshopDraft;
@@ -109,8 +110,11 @@ export default function InsightScriptReadonlyView({
                 <summary className="cursor-pointer select-none px-3 py-2 text-xs font-bold text-slate-200">
                   {phase.title || `阶段${phase.phaseId}`}
                 </summary>
-                <div className="px-3 pb-3 text-xs leading-relaxed text-slate-300 whitespace-pre-wrap">
-                  {phase.content || '（暂无正文）'}
+                <div className="px-3 pb-3 text-xs leading-relaxed text-slate-300">
+                  <MarkdownRenderer
+                    content={phase.content || '（暂无正文）'}
+                    className="prose-invert text-xs text-slate-300 prose-p:my-1.5 prose-strong:text-slate-100 prose-headings:text-slate-100"
+                  />
                 </div>
               </details>
             ))}

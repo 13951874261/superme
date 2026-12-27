@@ -37,6 +37,7 @@ export default function LoginPage({ onUnlock }: LoginPageProps) {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const submitLockRef = useRef(false);
 
   useGSAP(
     () => {
@@ -119,7 +120,7 @@ export default function LoginPage({ onUnlock }: LoginPageProps) {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isSubmitting) return;
+    if (isSubmitting || submitLockRef.current) return;
 
     const trimmed = account.trim();
     if (!trimmed || !inviteToken) {
@@ -130,6 +131,7 @@ export default function LoginPage({ onUnlock }: LoginPageProps) {
       return;
     }
 
+    submitLockRef.current = true;
     setIsSubmitting(true);
     setErrorField(null);
     setErrorMsg('');
@@ -154,6 +156,7 @@ export default function LoginPage({ onUnlock }: LoginPageProps) {
       setErrorMsg('暂时无法验证，请稍后重试');
       inputRef.current?.focus();
     } finally {
+      submitLockRef.current = false;
       setIsSubmitting(false);
     }
   };

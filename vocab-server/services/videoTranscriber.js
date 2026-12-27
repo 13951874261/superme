@@ -1,6 +1,6 @@
 const fs = require('fs');
 const path = require('path');
-const { exec } = require('child_process');
+const { execFile } = require('child_process');
 const { validateUrl } = require('./urlValidator');
 const {
   isPlatformVideoUrl,
@@ -19,6 +19,33 @@ const {
 const TMP_VIDEO_DIR = process.env.TMP_VIDEO_DIR || path.join(__dirname, '../public/temp_videos');
 if (!fs.existsSync(TMP_VIDEO_DIR)) {
   fs.mkdirSync(TMP_VIDEO_DIR, { recursive: true });
+}
+
+/**
+ * 带重定向逐跳 SSRF 校验的 fetch
+ */
+async function safeFetchWithValidatedRedirects(initialUrl, maxRedirects = 3) {
+  let currentUrl = initialUrl;
+  for (let i = 0; i <= maxRedirects; i++) {
+    const valid = await validateUrl(currentUrl);
+    if (!valid) {
+      throw new Error('视频链接或重定向目标为非法或受限内部地址');
+    }
+    const res = await fetch(currentUrl, { redirect: 'manual' });
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      if (!location) {
+        throw new Error(`视频下载重定向缺少 Location (HTTP ${res.status})`);
+      }
+      if (i === maxRedirects) {
+        throw new Error('视频下载重定向次数过多');
+      }
+      currentUrl = new URL(location, currentUrl).toString();
+      continue;
+    }
+    return res;
+  }
+  throw new Error('视频下载重定向次数过多');
 }
 
 /**
@@ -87,7 +114,7 @@ async function startTranscribeTask(taskId, {
         taskQueue.updateTask(taskId, { progress: 15, logs: ['开始从链接下载视频…'] });
         videoPath = path.join(TMP_VIDEO_DIR, `video_${taskId}.mp4`);
         
-        const response = await fetch(url);
+        const response = await safeFetchWithValidatedRedirects(url);
         if (!response.ok) {
           throw new Error(`视频下载失败，HTTP 状态码: ${response.status}`);
         }
@@ -129,8 +156,9 @@ async function startTranscribeTask(taskId, {
       taskQueue.updateTask(taskId, { progress: 40, logs: ['视频文件就位，准备提取音轨'] });
     } else if (fileBase64) {
       taskQueue.updateTask(taskId, { progress: 20, logs: ['接收到上传的视频文件，正在还原…'] });
-      const name = fileName || `uploaded_${taskId}.mp4`;
-      videoPath = path.join(TMP_VIDEO_DIR, `video_${taskId}_${name}`);
+      const rawName = String(fileName || `uploaded_${taskId}.mp4`);
+      const safeName = path.basename(rawName).replace(/[^a-zA-Z0-9._-]/g, '_') || `uploaded_${taskId}.mp4`;
+      videoPath = path.join(TMP_VIDEO_DIR, `video_${taskId}_${safeName}`);
 
       const base64Data = fileBase64.replace(/^data:.*?;base64,/, '');
       const buffer = Buffer.from(base64Data, 'base64');
@@ -159,10 +187,10 @@ async function startTranscribeTask(taskId, {
     });
 
     await new Promise((resolve, reject) => {
-      const cmd = platformAudioPath
-        ? `ffmpeg -y -i "${ffmpegInputPath}" -acodec libmp3lame -ar 16000 -ac 1 "${audioPath}"`
-        : `ffmpeg -y -i "${ffmpegInputPath}" -vn -acodec libmp3lame -ar 16000 -ac 1 "${audioPath}"`;
-      exec(cmd, (error, stdout, stderr) => {
+      const args = platformAudioPath
+        ? ['-y', '-i', ffmpegInputPath, '-acodec', 'libmp3lame', '-ar', '16000', '-ac', '1', audioPath]
+        : ['-y', '-i', ffmpegInputPath, '-vn', '-acodec', 'libmp3lame', '-ar', '16000', '-ac', '1', audioPath];
+      execFile('ffmpeg', args, { windowsHide: true }, (error, stdout, stderr) => {
         if (error) {
           console.error('[FFmpeg Error]:', stderr);
           reject(new Error(`音频提取失败 (系统可能未配置 FFmpeg 环境): ${error.message}`));
@@ -239,29 +267,38 @@ async function startTranscribeTask(taskId, {
     // 自动触发 Dify 知识库导入与提纯分析入库
     taskQueue.updateTask(taskId, { progress: 96, logs: ['转写成功！正在自动执行 Dify 知识库导入与提纯分析…'] });
 
-    const DATASET_KEY = process.env.DIFY_VIDEO_DATASET_KEY || 'dataset-Jk5ehEEDT72wmXI5P68hcTlI';
-    const WORKFLOW_KEY = process.env.DIFY_VIDEO_WORKFLOW_KEY || 'app-cArGQg7bAnePU0ts63FoHrAG';
-    const BASE_URL = process.env.VITE_DIFY_API_BASE_URL || 'https://dify.234124123.xyz/v1';
-    const KNOWLEAGE_PRO_SCENARIOS_DATASET_ID = 'c53857b1-f54f-42ef-a6e8-fe54e9333862';
+    const DATASET_KEY = process.env.DIFY_VIDEO_DATASET_KEY || process.env.DIFY_KB_API_KEY || '';
+    const WORKFLOW_KEY = process.env.DIFY_VIDEO_WORKFLOW_KEY || '';
+    const BASE_URL = (process.env.DIFY_API_BASE_URL || process.env.VITE_DIFY_API_BASE_URL || 'https://dify.234124123.xyz/v1').replace(/\/$/, '');
+    const datasetId = process.env.DIFY_VIDEO_DATASET_ID || process.env.DIFY_KB_DATASET_ID || '';
 
-    // 1. 使用固定 ID 访问 Knowleage_Pro_Scenarios 知识库
-    const datasetId = KNOWLEAGE_PRO_SCENARIOS_DATASET_ID;
+    if (!DATASET_KEY || !WORKFLOW_KEY || !datasetId) {
+      taskQueue.updateTask(taskId, {
+        status: 'completed',
+        progress: 100,
+        logs: ['转写完成；未配置 DIFY_VIDEO_DATASET_KEY / DIFY_VIDEO_WORKFLOW_KEY / DIFY_VIDEO_DATASET_ID，已跳过知识库自动导入。'],
+        result: virtualMaterial,
+      });
+      return virtualMaterial;
+    }
 
-    // 2. 清空旧文档
-    taskQueue.updateTask(taskId, { logs: ['正在清空 Knowleage_Pro_Scenarios 知识库旧文档…'] });
-    const docsResponse = await fetch(`${BASE_URL}/datasets/${datasetId}/documents?page=1&limit=100`, {
-      headers: { 'Authorization': `Bearer ${DATASET_KEY}` }
-    });
-    const docsData = await docsResponse.json();
-    const docIds = docsData.data?.map(d => d.id) || [];
-    
-    if (docIds.length > 0) {
-      await Promise.all(docIds.map(docId => 
-        fetch(`${BASE_URL}/datasets/${datasetId}/documents/${docId}`, {
-          method: 'DELETE',
-          headers: { 'Authorization': `Bearer ${DATASET_KEY}` }
-        })
-      ));
+    // 仅在显式允许时才清空目标知识库旧文档，避免跨库误删
+    if (process.env.DIFY_VIDEO_KB_PURGE_BEFORE_UPLOAD === '1') {
+      taskQueue.updateTask(taskId, { logs: ['已显式开启 DIFY_VIDEO_KB_PURGE_BEFORE_UPLOAD=1，正在清理目标知识库旧文档…'] });
+      const docsResponse = await fetch(`${BASE_URL}/datasets/${datasetId}/documents?page=1&limit=100`, {
+        headers: { 'Authorization': `Bearer ${DATASET_KEY}` }
+      });
+      const docsData = await docsResponse.json();
+      const docIds = docsData.data?.map(d => d.id) || [];
+
+      if (docIds.length > 0) {
+        await Promise.all(docIds.map(docId =>
+          fetch(`${BASE_URL}/datasets/${datasetId}/documents/${docId}`, {
+            method: 'DELETE',
+            headers: { 'Authorization': `Bearer ${DATASET_KEY}` }
+          })
+        ));
+      }
     }
 
     // 3. 上传新文档并进行向量化

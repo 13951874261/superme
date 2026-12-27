@@ -700,7 +700,7 @@ export function dictionaryHeadwordMatchesQuery(payload: any, query: string): boo
 }
 
 /** 词典查询（由后端代理 Dify，避免前端暴露 token） */
-export async function queryDictionary(params: DictQueryParams): Promise<DictResult> {
+export async function queryDictionary(params: DictQueryParams, signal?: AbortSignal): Promise<DictResult> {
   let resolvedDirection = params.direction || 'auto';
   if (params.dictType === 'en_zh_bidirectional' && (!params.direction || params.direction === 'auto')) {
     const hasChinese = /[\u4e00-\u9fa5]/.test(params.word || '');
@@ -711,6 +711,7 @@ export async function queryDictionary(params: DictQueryParams): Promise<DictResu
     const res = await fetch('/api/dify/dict-query', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal,
       body: JSON.stringify({
         ...params,
         userContext: params.userContext || '',
@@ -732,7 +733,9 @@ export async function queryDictionary(params: DictQueryParams): Promise<DictResu
     interceptOutputText(data);
     return data as DictResult;
   } catch (err: any) {
-    console.error('[vocabAPI] queryDictionary exception:', err);
+    if (err?.name !== 'AbortError') {
+      console.error('[vocabAPI] queryDictionary exception:', err);
+    }
     throw err;
   }
 }
@@ -754,7 +757,8 @@ export async function queryDictionaryWithEnrichmentPoll(
   // 后端增强单任务最长 180s，前端需覆盖排队与缓存落库时间。
   const maxAttempts = options?.maxAttempts ?? 70;
   const intervalMs = options?.intervalMs ?? 3000;
-  let latest = await queryDictionary(params);
+  const signal = options?.signal;
+  let latest = await queryDictionary(params, signal);
   options?.onUpdate?.(latest);
 
   const shouldKeepPolling = (r: DictResult) => {
@@ -776,18 +780,30 @@ export async function queryDictionaryWithEnrichmentPoll(
   }
 
   for (let i = 0; i < maxAttempts; i += 1) {
-    if (options?.signal?.aborted) break;
-    await new Promise((r) => setTimeout(r, intervalMs));
-    if (options?.signal?.aborted) break;
+    if (signal?.aborted) break;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, intervalMs);
+      const onAbort = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+    if (signal?.aborted) break;
     try {
-      const next = await queryDictionary(params);
-      if (!next?.ok) continue;
+      const next = await queryDictionary(params, signal);
+      if (signal?.aborted || !next?.ok) continue;
       latest = next;
       options?.onUpdate?.(next);
       if (!shouldKeepPolling(next)) {
         return next;
       }
     } catch {
+      if (signal?.aborted) break;
       // keep polling
     }
   }

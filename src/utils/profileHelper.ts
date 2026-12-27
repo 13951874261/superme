@@ -51,11 +51,21 @@ function generateAppUserId(): string {
   return `user_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
+export function readStoredAppUserId(): string {
+  try {
+    const existing = localStorage.getItem(USER_ID_KEY);
+    if (existing && existing !== 'default-user' && existing.trim() !== '') return existing.trim();
+  } catch {
+    // ignore storage errors
+  }
+  return '';
+}
+
 /**
  * 确保 localStorage 中存在用户 ID。
  * - 已有 ID：直接返回（登录时不覆盖）
  * - 首次登录且传入 customId：使用用户填写的标识
- * - 首次登录且未填写：自动生成 UUID 并持久化
+ * - 未登录且未传入 customId：不再硬编码写入真实账号，返回空串
  */
 export function ensureAppUserId(customId?: string): string {
   if (customId?.trim()) {
@@ -65,12 +75,7 @@ export function ensureAppUserId(customId?: string): string {
     return sanitized;
   }
 
-  const existing = localStorage.getItem(USER_ID_KEY);
-  if (existing && existing !== 'default-user' && existing.trim() !== '') return existing;
-
-  const defaultId = 'lzhmy';
-  localStorage.setItem(USER_ID_KEY, defaultId);
-  return defaultId;
+  return readStoredAppUserId();
 }
 
 /** 手动设置用户 ID（如全局设置中修改），会写入 localStorage */
@@ -86,9 +91,7 @@ export function dispatchUserIdChanged() {
 }
 
 export function getAppUserId(): string {
-  const existing = localStorage.getItem(USER_ID_KEY);
-  if (existing && existing !== 'default-user' && existing.trim() !== '') return existing;
-  return ensureAppUserId();
+  return readStoredAppUserId();
 }
 
 function getStoredProfileRaw(userId?: string): string {

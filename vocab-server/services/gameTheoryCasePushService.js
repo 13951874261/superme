@@ -157,39 +157,47 @@ async function generateWithDify({
   existingCases,
   userProfile,
   gameModel,
-  fetchImpl
+  fetchImpl,
+  timeoutMs = Number(process.env.PUSH_DIFY_TIMEOUT_MS || 30000),
 }) {
   if (!apiKey) return null;
   const doFetch = fetchImpl || fetch;
-  const response = await doFetch(`${String(baseUrl || '').replace(/\/$/, '')}/workflows/run`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      inputs: {
-        scene_type: env || 'corp_clash',
-        game_model: gameModel || '',
-        avoid_topics: (avoidTopics || []).join(', '),
-        existing_cases: existingCases || '',
-        user_profile: userProfile || '',
-        generation_request:
-          '生成一个与数据库已存案例完全不重复的高管斗争深度案例。' +
-          `【硬性要求】1. background 去空白必须≥${GT_CASE_BG_MIN}字，必须出现至少三方具名或具体职级角色（如董事长/CEO/投资人/VP/总监/法务等）；` +
-          '2. 必须包含明确的会议场合或时限压力（如周五闭门会/今晚截止/会前对账等）；' +
-          '3. 严禁出现“高度重视、统筹兼顾、战略定力、深刻理解”等假大空公文套话；' +
-          '4. incomplete_info 必须≥20字，交代关键信息盲区；' +
-          '5. decision_point 必须≥20字，设置选边即伤、进退两难的尖锐决策点，直接停在抉择时刻。'
-      },
-      response_mode: 'blocking',
-      user: 'game-theory-case-generator'
-    })
-  });
-  if (!response.ok) throw new Error(`Dify HTTP ${response.status}`);
-  const payload = await response.json();
-  const output = payload?.data?.outputs?.case_json
-    ?? payload?.data?.outputs?.text
-    ?? payload?.data?.outputs?.result;
-  const parsed = parseCase(output);
-  return isValidCase(parsed) ? normalizeCase(parsed, env) : null;
+  const controller = new AbortController();
+  const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    const response = await doFetch(`${String(baseUrl || '').replace(/\/$/, '')}/workflows/run`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+      signal: controller.signal,
+      body: JSON.stringify({
+        inputs: {
+          scene_type: env || 'corp_clash',
+          game_model: gameModel || '',
+          avoid_topics: (avoidTopics || []).join(', '),
+          existing_cases: existingCases || '',
+          user_profile: userProfile || '',
+          generation_request:
+            '生成一个与数据库已存案例完全不重复的高管斗争深度案例。' +
+            `【硬性要求】1. background 去空白必须≥${GT_CASE_BG_MIN}字，必须出现至少三方具名或具体职级角色（如董事长/CEO/投资人/VP/总监/法务等）；` +
+            '2. 必须包含明确的会议场合或时限压力（如周五闭门会/今晚截止/会前对账等）；' +
+            '3. 严禁出现“高度重视、统筹兼顾、战略定力、深刻理解”等假大空公文套话；' +
+            '4. incomplete_info 必须≥20字，交代关键信息盲区；' +
+            '5. decision_point 必须≥20字，设置选边即伤、进退两难的尖锐决策点，直接停在抉择时刻。'
+        },
+        response_mode: 'blocking',
+        user: 'game-theory-case-generator'
+      })
+    });
+    if (!response.ok) throw new Error(`Dify HTTP ${response.status}`);
+    const payload = await response.json();
+    const output = payload?.data?.outputs?.case_json
+      ?? payload?.data?.outputs?.text
+      ?? payload?.data?.outputs?.result;
+    const parsed = parseCase(output);
+    return isValidCase(parsed) ? normalizeCase(parsed, env) : null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function initGameTheoryCasePushTables(db) {
@@ -255,44 +263,93 @@ function isExcluded(caseItem, excludeIds = []) {
   return excluded.has(caseItem.id) || excluded.has(caseItem.dedupe_key);
 }
 
-function createService({ db, apiKey, baseUrl, fetchImpl } = {}) {
+function createService({ db, apiKey, baseUrl, fetchImpl, syncBudgetMs } = {}) {
+  const inflight = new Map();
+  const resolvedBudgetMs = typeof syncBudgetMs === 'number'
+    ? syncBudgetMs
+    : (fetchImpl ? 0 : Number(process.env.PUSH_SYNC_BUDGET_MS || 2500));
+
+  async function runGeneration({ env, excludeIds, userProfile, gameModel, userId, catalog, injected }) {
+    let generated = null;
+    try {
+      generated = await generateWithDify({
+        apiKey,
+        baseUrl,
+        env,
+        avoidTopics: excludeIds,
+        existingCases: formatExistingCases(catalog),
+        userProfile: userProfile || (injected?.isDeepened ? `【加深博弈要求】案例必须体现以下深度博弈概念：\n${injected.context}` : undefined),
+        gameModel,
+        fetchImpl
+      });
+    } catch (error) {
+      console.warn('[Game Theory Case Push] Dify generation failed:', error.message);
+      return null;
+    }
+
+    if (generated && injected && injected.isDeepened) {
+      const hardness = evaluateGameTheoryCaseHardness(generated, { injectedKnowledge: injected.context });
+      if (!hardness.ok) {
+        console.warn('[Game Theory Case Push] generated case rejected by hardness gate:', hardness.reason);
+        return null;
+      }
+    }
+
+    if (!generated || conflictsWithCatalog(generated, catalog)) {
+      return null;
+    }
+    try {
+      saveGeneratedCase(db, generated);
+    } catch (saveErr) {
+      console.warn('[Game Theory Case Push] saveGeneratedCase failed:', saveErr.message);
+    }
+    return generated;
+  }
+
   return {
     async getCasePush({ env, excludeIds, userProfile, gameModel, userId } = {}) {
       const catalog = listStoredCatalog(db);
       const injected = userId && db ? loadInjectedKnowledgeSafe(db, userId, 'game_theory') : null;
+      const inflightKey = `${userId || 'anon'}:${env || 'corp_clash'}`;
+
+      let genPromise = inflight.get(inflightKey);
+      if (!genPromise) {
+        genPromise = runGeneration({ env, excludeIds, userProfile, gameModel, userId, catalog, injected })
+          .finally(() => {
+            if (inflight.get(inflightKey) === genPromise) inflight.delete(inflightKey);
+          });
+        inflight.set(inflightKey, genPromise);
+      }
+
       let generated = null;
-      let source = 'dify';
-      try {
-        generated = await generateWithDify({
-          apiKey,
-          baseUrl,
-          env,
-          avoidTopics: excludeIds,
-          existingCases: formatExistingCases(catalog),
-          userProfile: userProfile || (injected?.isDeepened ? `【加深博弈要求】案例必须体现以下深度博弈概念：\n${injected.context}` : undefined),
-          gameModel,
-          fetchImpl
-        });
-      } catch (error) {
-        console.warn('[Game Theory Case Push] Dify generation failed:', error.message);
-      }
-
-      // 若处于加深状态 (difficulty >= 3)，必须过加深硬卡
-      if (generated && injected && injected.isDeepened) {
-        const hardness = evaluateGameTheoryCaseHardness(generated, { injectedKnowledge: injected.context });
-        if (!hardness.ok) {
-          console.warn('[Game Theory Case Push] generated case rejected by hardness gate:', hardness.reason);
-          generated = null;
+      let timedOut = false;
+      if (resolvedBudgetMs > 0) {
+        const sentinel = Symbol('timeout');
+        let timer = null;
+        const raced = await Promise.race([
+          genPromise,
+          new Promise((resolve) => {
+            timer = setTimeout(() => resolve(sentinel), resolvedBudgetMs);
+            timer.unref?.();
+          }),
+        ]);
+        if (timer) clearTimeout(timer);
+        if (raced === sentinel) {
+          timedOut = true;
+          genPromise.catch(() => {});
+        } else {
+          generated = raced;
         }
+      } else {
+        generated = await genPromise;
       }
 
-      if (!generated || isExcluded(generated, excludeIds) || conflictsWithCatalog(generated, catalog)) {
+      let source = 'dify';
+      if (!generated || isExcluded(generated, excludeIds)) {
         source = 'fallback';
         generated = pickFromDb(db, env, excludeIds) || pickFallback(env, excludeIds);
-      } else {
-        saveGeneratedCase(db, generated);
       }
-      return withQuality({ ...generated, source });
+      return withQuality({ ...generated, source, ...(timedOut ? { warming: true } : {}) });
     }
   };
 }

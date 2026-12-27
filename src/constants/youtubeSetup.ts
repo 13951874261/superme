@@ -1,4 +1,7 @@
-export const API_BASE = process.env.NODE_ENV === 'production' ? '' : 'http://localhost:3001';
+const isLocalDevHost =
+  typeof window !== 'undefined' &&
+  (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
+export const API_BASE = import.meta.env.DEV && isLocalDevHost ? 'http://localhost:3001' : '';
 
 export const YOUTUBE_SETUP_KIT_URL = `${API_BASE}/api/materials/youtube-setup-kit.zip`;
 

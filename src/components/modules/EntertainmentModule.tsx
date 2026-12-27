@@ -1148,6 +1148,12 @@ export default function EntertainmentModule() {
 
                     </div>
 
+                  ) : dailyPushLoading ? (
+
+                    <div className="rounded-lg border border-zinc-200 bg-zinc-50 p-4 text-[11px] text-zinc-500">
+                      正在加载今日审美场景…
+                    </div>
+
                   ) : (
 
                     <p className="text-[11px] text-zinc-400">暂无每日推送场景，请稍后再试</p>

@@ -87,12 +87,21 @@ function getFreeOralSession(db, { sessionId, userId, withMessages = true }) {
   const session = mapSession(db.prepare(`
     SELECT * FROM free_oral_sessions WHERE id = ? AND user_id = ?
   `).get(sessionId, userId));
-  if (!session || !withMessages) return session;
+  if (!session) return null;
+  if (!withMessages) {
+    const countRow = db.prepare(`
+      SELECT COUNT(*) AS message_count FROM free_oral_messages
+      WHERE session_id = ? AND user_id = ?
+    `).get(sessionId, userId);
+    session.messageCount = Number(countRow?.message_count || 0);
+    return session;
+  }
   session.messages = db.prepare(`
     SELECT id, role, content, created_at, client_message_id, status FROM free_oral_messages
     WHERE session_id = ? AND user_id = ?
     ORDER BY created_at ASC, rowid ASC
   `).all(sessionId, userId).map(mapMessage);
+  session.messageCount = session.messages.length;
   return session;
 }
 

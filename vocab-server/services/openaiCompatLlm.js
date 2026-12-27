@@ -1,9 +1,9 @@
 const http = require('http');
 const https = require('https');
 
-const DEFAULT_LLM_URL = 'https://fet.234124123.xyz/v1/chat/completions';
-const DEFAULT_LLM_KEY = 'sk-d2c5fb65e9516bbc-rd1lv9-762292df';
-const DEFAULT_LLM_MODELS = ['mart-paid'];
+const DEFAULT_LLM_URL = 'http://192.210.136.140:20128/v1/chat/completions';
+const DEFAULT_LLM_KEY = '';
+const DEFAULT_LLM_MODELS = ['mart_cursor'];
 
 function isUsableLlmKey(value) {
   const key = String(value || '').trim();
@@ -19,6 +19,7 @@ function getLlmUrl() {
 function getLlmKey(override) {
   const candidates = [
     override,
+    process.env.LLM_API_KEY,
     process.env.LISTEN_LLM_API_KEY,
     process.env.VOCAB_MATRIX_LLM_API_KEY,
     process.env.WRITE_GOVERNANCE_LLM_KEY,

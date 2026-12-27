@@ -73,10 +73,17 @@ async function lookupDifyEmbedSession({
     return { conversationId: null, sessionUserId: loginId, stale: false, forceNew: true, reason: 'misconfigured' };
   }
 
+  let abortedByBudget = false;
   async function upstream(url, headers = {}) {
-    if (remaining() < MIN_UPSTREAM_MS) return null;
+    if (remaining() < MIN_UPSTREAM_MS) {
+      abortedByBudget = true;
+      return null;
+    }
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), remaining());
+    const timer = setTimeout(() => {
+      abortedByBudget = true;
+      controller.abort();
+    }, remaining());
     try {
       return await fetchImpl(url, {
         headers: {
@@ -86,7 +93,12 @@ async function lookupDifyEmbedSession({
         signal: controller.signal,
       });
     } catch (err) {
-      console.error('[embed-session] upstream failed:', err);
+      if (err?.name === 'AbortError') {
+        abortedByBudget = true;
+        console.warn('[embed-session] upstream aborted (budget exhausted):', url);
+      } else {
+        console.error('[embed-session] upstream failed:', err?.message || err);
+      }
       return null;
     } finally {
       clearTimeout(timer);
@@ -156,7 +168,7 @@ async function lookupDifyEmbedSession({
       sessionUserId: loginId,
       stale: false,
       forceNew: true,
-      reason: remaining() < MIN_UPSTREAM_MS ? 'timeout' : 'no_conversation',
+      reason: (abortedByBudget || remaining() < MIN_UPSTREAM_MS) ? 'timeout' : 'no_conversation',
     };
   }
 

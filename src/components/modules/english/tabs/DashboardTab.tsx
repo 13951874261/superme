@@ -71,6 +71,7 @@ export default function DashboardTab() {
 
   const [isCustomThemeModalOpen, setIsCustomThemeModalOpen] = useState(false);
   const [isSopExpanded, setIsSopExpanded] = useState(false);
+  const autoGenerateLockRef = useRef(false);
   const currentCustomTheme = customThemes?.find(c => (c.displayName || c.themeName) === theme);
 
   // 主题锁定机制 - 单一数据源
@@ -647,10 +648,14 @@ export default function DashboardTab() {
 
 
   const handleAutoGenerate = async (e?: React.MouseEvent<HTMLButtonElement>) => {
+    if (typeof autoGenerateLockRef !== 'undefined' && autoGenerateLockRef.current) return;
+    if (typeof autoGenerateLockRef !== 'undefined') autoGenerateLockRef.current = true;
     const handoffAnchor = (e?.currentTarget as HTMLElement) || null;
     const clickedAt = Date.now();
     let taskId: string | undefined;
+    let settled = false;
     const overlayTimer = setTimeout(() => {
+      if (settled) return;
       setIsAutoGenerating(false);
       if (!taskId) {
         showNotice('dashboard', '请求仍在提交，可继续操作；受理后会自动加入任务中心', 'info');
@@ -679,6 +684,8 @@ export default function DashboardTab() {
       });
 
       if (exactRes.found && exactRes.data) {
+        settled = true;
+        clearTimeout(overlayTimer);
         showNotice('dashboard', '已找到长文和词汇，直接加载，也可以重新生成', 'success');
         setBriefingTab('longform');
         setGeneratedArticle(exactRes.data.article);
@@ -755,6 +762,8 @@ export default function DashboardTab() {
 
       // 无 taskId：同步结果（极少）——直接渲染
       if (!started.taskId) {
+        settled = true;
+        clearTimeout(overlayTimer);
         applyDisplayResult(started);
         setIsAutoGenerating(false);
         return;
@@ -825,8 +834,10 @@ export default function DashboardTab() {
       console.error('生成今日长文失败:', e);
       showNotice('dashboard', '生成失败，请稍后重试', 'error');
     } finally {
+      settled = true;
       clearTimeout(overlayTimer);
       setIsAutoGenerating(false);
+      if (typeof autoGenerateLockRef !== 'undefined') autoGenerateLockRef.current = false;
     }
   };
 

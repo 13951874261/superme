@@ -67,7 +67,12 @@ function createAuthService(db, { ttlMs = 30 * 24 * 60 * 60 * 1000 } = {}) {
 function cookieToken(req) {
   const prefix = `${COOKIE_NAME}=`;
   const part = String(req.headers.cookie || '').split(';').map((value) => value.trim()).find((value) => value.startsWith(prefix));
-  return part ? decodeURIComponent(part.slice(prefix.length)) : '';
+  if (!part) return '';
+  try {
+    return decodeURIComponent(part.slice(prefix.length));
+  } catch {
+    return '';
+  }
 }
 
 function requireAuth(auth) {
@@ -80,6 +85,7 @@ function requireAuth(auth) {
 }
 
 function bindAuthenticatedUser(req, _res, next) {
+  if (!req.auth?.userId) return next();
   for (const source of [req.body, req.query]) {
     if (!source || typeof source !== 'object' || Array.isArray(source)) continue;
     source.userId = req.auth.userId;

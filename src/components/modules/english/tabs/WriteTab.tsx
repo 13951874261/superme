@@ -115,6 +115,7 @@ export default function WriteTab({ variant = 'en' }: { variant?: WriteVariant })
   // 控制论锁定与右侧面板展示状态
   const [isCyberLocked, setIsCyberLocked] = useState(false);
   const [showContextSheet, setShowContextSheet] = useState(false);
+  const [reviewError, setReviewError] = useState<string | null>(null);
 
   // 同步锁定与面板状态：英语写作按 L3 锁模块；中文文治不锁，避免两套评分串台
   useEffect(() => {
@@ -260,6 +261,7 @@ export default function WriteTab({ variant = 'en' }: { variant?: WriteVariant })
       return;
     }
     setIsReviewing(true);
+    setReviewError(null);
     playScan();
     showNotice('review', '提交审阅中...', 'info');
 
@@ -414,7 +416,9 @@ ${benchmarkText
     } catch (error) {
       playError();
       console.error('审阅失败:', error);
-      showNotice('review', '审阅失败，请检查网络后重试', 'error');
+      const errMsg = error instanceof Error && error.message ? error.message : '审阅失败，请稍后重试';
+      setReviewError(errMsg);
+      showNotice('review', errMsg, 'error');
     } finally {
       setIsReviewing(false);
     }
@@ -672,8 +676,34 @@ ${benchmarkText
               </div>
             )}
 
+            {reviewError && (
+              <div
+                role="alert"
+                className="mt-3 p-3.5 bg-red-50 border border-red-200 rounded-xl text-red-700 text-xs font-medium flex items-center justify-between gap-3"
+              >
+                <span className="flex-1 break-words">{reviewError}</span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => { playClick(); void handleReview(); }}
+                    disabled={isReviewing || !writingText}
+                    className="px-2.5 py-1 rounded-lg bg-red-600 text-white text-[11px] font-bold hover:bg-red-700 disabled:opacity-50 cursor-pointer"
+                  >
+                    重试
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setReviewError(null)}
+                    className="px-2 py-1 rounded-lg border border-red-200 text-red-600 text-[11px] font-bold hover:bg-red-100 cursor-pointer"
+                  >
+                    关闭
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* 审阅触发按钮 */}
-            <div className="mt-4 shrink-0 flex flex-col gap-2">
+            <div className="mt-4 pb-8 shrink-0 flex flex-col gap-2">
               <button
                 onClick={() => { playClick(); handleReview(); }}
                 disabled={isReviewing || !writingText}
