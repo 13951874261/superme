@@ -46,11 +46,11 @@ const {
 } = require('./services/profileDedupe');
 
 const multer = require('multer');
-const uploadDir = path.join(__dirname, 'public', 'temp_videos');
+const uploadDir = process.env.TMP_VIDEO_DIR || path.join(__dirname, 'private', 'temp_videos');
 if (!fs.existsSync(uploadDir)) {
   fs.mkdirSync(uploadDir, { recursive: true });
 }
-const chunkDir = path.join(__dirname, 'public', 'temp_chunks');
+const chunkDir = process.env.TMP_CHUNK_DIR || path.join(__dirname, 'private', 'temp_chunks');
 if (!fs.existsSync(chunkDir)) {
   fs.mkdirSync(chunkDir, { recursive: true });
 }
@@ -157,10 +157,7 @@ if (!fs.existsSync(longAudioDir)) {
   fs.mkdirSync(longAudioDir, { recursive: true });
 }
 // ???????????????????????????????
-const tempVideoDir = path.join(__dirname, 'public', 'temp_videos');
-if (!fs.existsSync(tempVideoDir)) {
-  fs.mkdirSync(tempVideoDir, { recursive: true });
-}
+const tempVideoDir = uploadDir;
 const tacticsMediaDir = path.join(__dirname, 'public', 'tactics_media');
 if (!fs.existsSync(tacticsMediaDir)) {
   fs.mkdirSync(tacticsMediaDir, { recursive: true });
@@ -12800,7 +12797,17 @@ app.post('/api/media/acquire', async (req, res) => {
   }
 });
 
-app.post('/api/media/upload', upload.single('file'), bindAuthenticatedUser, async (req, res) => {
+app.post('/api/media/upload', (req, res, next) => upload.single('file')(req, res, (err) => {
+  if (err) {
+    console.error('[Media Upload Multer Error]:', err);
+    return res.status(err.statusCode || 500).json({
+      success: false,
+      errorCode: 'UPLOAD_FAILED',
+      error: err.message || '上传失败',
+    });
+  }
+  return next();
+}), bindAuthenticatedUser, async (req, res) => {
   const file = req.file || req.files?.[0];
   try {
     const userId = req.auth?.userId;

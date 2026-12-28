@@ -236,3 +236,22 @@ test('dispatchAssetToProcessing 音频透传 keepVideo:true，字幕走提纯回
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('临时上传/分片/视频目录默认位于 private/ 且 /api/media/upload 包裹 multer JSON 错误', () => {
+  const serverSrc = fs.readFileSync(path.join(__dirname, '../server.js'), 'utf8');
+  const dlSrc = fs.readFileSync(path.join(__dirname, '../services/platformVideoDownloader.js'), 'utf8');
+  const vtSrc = fs.readFileSync(path.join(__dirname, '../services/videoTranscriber.js'), 'utf8');
+
+  assert.equal(serverSrc.includes("path.join(__dirname, 'public', 'temp_videos')"), false);
+  assert.equal(serverSrc.includes("path.join(__dirname, 'public', 'temp_chunks')"), false);
+  assert.match(serverSrc, /const uploadDir = process\.env\.TMP_VIDEO_DIR \|\| path\.join\(__dirname, 'private', 'temp_videos'\);/);
+  assert.match(serverSrc, /const chunkDir = process\.env\.TMP_CHUNK_DIR \|\| path\.join\(__dirname, 'private', 'temp_chunks'\);/);
+  assert.match(serverSrc, /const tempVideoDir = uploadDir;/);
+  assert.match(serverSrc, /app\.post\('\/api\/media\/upload'[\s\S]{0,400}errorCode:\s*'UPLOAD_FAILED'/);
+
+  assert.equal(dlSrc.includes('../public/temp_videos'), false);
+  assert.match(dlSrc, /path\.join\(__dirname, '\.\.\/private\/temp_videos'\)/);
+
+  assert.equal(vtSrc.includes('../public/temp_videos'), false);
+  assert.match(vtSrc, /path\.join\(__dirname, '\.\.\/private\/temp_videos'\)/);
+});

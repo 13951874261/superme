@@ -4,7 +4,7 @@ const { execFileSync } = require('child_process');
 const youtubedl = require('youtube-dl-exec');
 const { getYoutubeProxy, getYoutubeCookiesFile } = require('./youtubeRuntimeConfig');
 
-const TMP_VIDEO_DIR = process.env.TMP_VIDEO_DIR || path.join(__dirname, '../public/temp_videos');
+const TMP_VIDEO_DIR = process.env.TMP_VIDEO_DIR || path.join(__dirname, '../private/temp_videos');
 const BROWSER_UA = process.env.YTDLP_BROWSER_UA
   || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 

@@ -16,7 +16,7 @@ const {
 } = require('./vocabExtractFallback');
 
 // 临时目录初始化
-const TMP_VIDEO_DIR = process.env.TMP_VIDEO_DIR || path.join(__dirname, '../public/temp_videos');
+const TMP_VIDEO_DIR = process.env.TMP_VIDEO_DIR || path.join(__dirname, '../private/temp_videos');
 if (!fs.existsSync(TMP_VIDEO_DIR)) {
   fs.mkdirSync(TMP_VIDEO_DIR, { recursive: true });
 }
