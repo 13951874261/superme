@@ -5,7 +5,7 @@ import { ScrambleTextPlugin } from 'gsap/ScrambleTextPlugin';
 
 gsap.registerPlugin(ScrambleTextPlugin);
 import SpeakButton from './SpeakButton';
-import { lookupVocabWords, queryDictionaryWithEnrichmentPoll, getVocabItem, updateWordPayload, buildVocabPayloadFromDict, buildDictDisplayPayloadFromVocab, vocabSyncFingerprint, hasDifyEnrichmentFields, dictionaryHeadwordMatchesQuery } from '../services/vocabAPI';
+import { lookupVocabWords, queryDictionaryWithEnrichmentPoll, getVocabItem, updateWordPayload, buildVocabPayloadFromDict, buildDictDisplayPayloadFromVocab, vocabSyncFingerprint, hasDifyEnrichmentFields, dictionaryHeadwordMatchesQuery, isManualCustomVocab } from '../services/vocabAPI';
 import type { ZhModernPayload, EnEnBusinessPayload, EnZhBidirectionalPayload } from '../services/vocabAPI';
 import { extractSynonymsAntonymsCollocations } from '../utils/vocabCsvExport';
 import {
@@ -928,20 +928,23 @@ export default function DictionaryPanel({ embedded = false }: { embedded?: boole
       setOpenDict(dictType);
       if (entry.id) vocabIdRef.current = entry.id;
       if (entry.payload && typeof entry.payload === 'object') {
+        const isManual = isManualCustomVocab(entry);
         const display = buildDictDisplayPayloadFromVocab(word, entry.payload);
         setResult({
           ok: true,
           type: dictType,
           fromVocabBook: true,
-          backgroundEnriching: true,
+          backgroundEnriching: !isManual,
           inVocabulary: true,
           payload: display as any,
         });
         setIsLoading(false);
         const firstKey = Object.keys(display)[0];
         if (firstKey) setActiveTab(firstKey);
+        if (isManual) return;
         void runDictSearch(dictType, word, { seedFromVocab: true });
       } else {
+        if (isManualCustomVocab(entry)) return;
         void runDictSearch(dictType, word);
       }
     };
@@ -1007,6 +1010,8 @@ export default function DictionaryPanel({ embedded = false }: { embedded?: boole
 
         const full = await getVocabItem(id);
         if (cancelled) return;
+        // 人工自制词卡禁止后台自动覆写
+        if (isManualCustomVocab(full)) return;
         // 二次校验：条目 word 必须与当前查询一致，防止 id 错绑
         if (full?.word && String(full.word).trim().toLowerCase() !== text.toLowerCase()) {
           console.warn('[DictionaryPanel] 跳过回写：生词本词条与查询不一致', full.word, text);
@@ -1014,15 +1019,23 @@ export default function DictionaryPanel({ embedded = false }: { embedded?: boole
           return;
         }
         const existing = full?.payload && typeof full.payload === 'object' ? full.payload : {};
+        const existingFp = vocabSyncFingerprint(existing);
         const next = buildVocabPayloadFromDict(result.payload, existing, {
           word: text,
           source: 'dictionary_query_sync',
           preserveExamples: true,
+          preferExistingText: true,
         });
         const fp = vocabSyncFingerprint(next);
-        if (fp === lastVocabSyncFpRef.current) return;
-        await updateWordPayload(id, next);
-        if (cancelled) return;
+        if (fp === existingFp || fp === lastVocabSyncFpRef.current) {
+          lastVocabSyncFpRef.current = fp;
+          return;
+        }
+        const res = await updateWordPayload(id, next, {
+          mode: 'enrich_only',
+          expectedUpdatedAt: full.payload_updated_at,
+        });
+        if (cancelled || res?.conflict || res?.unchanged) return;
         lastVocabSyncFpRef.current = fp;
         window.dispatchEvent(new Event('vocab-updated'));
       } catch (err) {

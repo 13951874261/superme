@@ -33,6 +33,10 @@ const {
   getHabitsByMonth,
   upsertHabits,
 } = require('./services/habitsService');
+const {
+  mergePayloadEnrichOnly,
+  computeChangedPayloadKeys,
+} = require('./services/vocabPayloadGuard');
 const { createRequestLoggerMiddleware } = require('./services/requestLogger');
 const {
   dedupeProfileLocal,
@@ -261,6 +265,10 @@ try {
 } catch (err) {
   // 已经存在该列
 }
+
+try {
+  db.prepare('ALTER TABLE vocabulary ADD COLUMN payload_updated_at INTEGER DEFAULT 0').run();
+} catch (err) {}
 
 // 归属存量历史数据至主账号 lzhmy
 try {
@@ -3862,9 +3870,9 @@ app.post('/api/vocab/add', (req, res) => {
     const now = Date.now();
 
     db.prepare(`
-      INSERT INTO vocabulary (id, user_id, word, dict_type, category, scene_type, payload, added_at, next_review_date, review_history, repetitions, interval_days, ease_factor)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(id, userId, word, dictType, actualCategory, scene_type, JSON.stringify(payload || {}), now, now, '[]', 0, 1, 2.5);
+      INSERT INTO vocabulary (id, user_id, word, dict_type, category, scene_type, payload, added_at, next_review_date, review_history, repetitions, interval_days, ease_factor, payload_updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(id, userId, word, dictType, actualCategory, scene_type, JSON.stringify(payload || {}), now, now, '[]', 0, 1, 2.5, now);
 
     res.json({ success: true, id, message: '存入成功' });
   } catch (error) {
@@ -4711,9 +4719,64 @@ app.patch('/api/vocab/update_payload/:id', (req, res) => {
   try {
     const userId = requireVocabUserId(req, res);
     if (!userId) return;
-        const result = db.prepare('UPDATE vocabulary SET payload = ? WHERE id = ? AND user_id = ?').run(JSON.stringify(req.body.payload), req.params.id, userId);
+    const row = db.prepare('SELECT id, dict_type, payload, payload_updated_at FROM vocabulary WHERE id = ? AND user_id = ?').get(req.params.id, userId);
+    if (!row) return res.status(404).json({ error: 'Word not found' });
+
+    let existingPayload = {};
+    try {
+      existingPayload = row.payload ? JSON.parse(row.payload) : {};
+    } catch {
+      existingPayload = {};
+    }
+    const incomingPayload = req.body?.payload && typeof req.body.payload === 'object' ? req.body.payload : {};
+    const mode = req.body?.mode === 'enrich_only' || incomingPayload?.source === 'dictionary_query_sync'
+      ? 'enrich_only'
+      : 'replace';
+
+    const currentUpdatedAt = Number(row.payload_updated_at || 0);
+    if (req.body?.expectedUpdatedAt != null && Number.isFinite(Number(req.body.expectedUpdatedAt))) {
+      if (currentUpdatedAt > Number(req.body.expectedUpdatedAt)) {
+        return res.status(409).json({
+          success: false,
+          error: 'stale_write',
+          conflict: true,
+          currentUpdatedAt,
+        });
+      }
+    }
+
+    let merged;
+    let changedKeys;
+    if (mode === 'enrich_only') {
+      const guarded = mergePayloadEnrichOnly(existingPayload, incomingPayload);
+      merged = guarded.merged;
+      changedKeys = guarded.changedKeys;
+      if (changedKeys.length === 0) {
+        return res.json({
+          success: true,
+          unchanged: true,
+          payload_updated_at: currentUpdatedAt,
+          changedKeys: [],
+        });
+      }
+    } else {
+      merged = incomingPayload;
+      changedKeys = computeChangedPayloadKeys(existingPayload, merged);
+    }
+
+    const now = Date.now();
+    const result = db.prepare('UPDATE vocabulary SET payload = ?, payload_updated_at = ? WHERE id = ? AND user_id = ?')
+      .run(JSON.stringify(merged), now, req.params.id, userId);
     if (result.changes === 0) return res.status(404).json({ error: 'Word not found' });
-    res.json({ success: true });
+
+    console.log(
+      '[VocabWrite] op=patch_payload id=%s user=%s mode=%s changedKeys=%s',
+      req.params.id,
+      userId,
+      mode,
+      changedKeys.join(',') || 'none',
+    );
+    res.json({ success: true, payload_updated_at: now, changedKeys });
   } catch (error) {
     res.status(500).json({ error: 'Database error' });
   }
@@ -4724,12 +4787,31 @@ app.put('/api/vocab/update/:id', (req, res) => {
   try {
     const userId = requireVocabUserId(req, res);
     if (!userId) return;
-        const id = req.params.id;
+    const id = req.params.id;
     const { word, category, payload } = req.body;
-    const result = db.prepare('UPDATE vocabulary SET word = ?, category = ?, payload = ? WHERE id = ? AND user_id = ?')
-      .run(word, category, JSON.stringify(payload || {}), id, userId);
+    const row = db.prepare('SELECT id, payload FROM vocabulary WHERE id = ? AND user_id = ?').get(id, userId);
+    if (!row) return res.status(404).json({ error: 'Word not found' });
+
+    let existingPayload = {};
+    try {
+      existingPayload = row.payload ? JSON.parse(row.payload) : {};
+    } catch {
+      existingPayload = {};
+    }
+    const nextPayload = payload && typeof payload === 'object' ? payload : {};
+    const changedKeys = computeChangedPayloadKeys(existingPayload, nextPayload);
+    const now = Date.now();
+    const result = db.prepare('UPDATE vocabulary SET word = ?, category = ?, payload = ?, payload_updated_at = ? WHERE id = ? AND user_id = ?')
+      .run(word, category, JSON.stringify(nextPayload), now, id, userId);
     if (result.changes === 0) return res.status(404).json({ error: 'Word not found' });
-    res.json({ success: true, message: '迁移成功' });
+
+    console.log(
+      '[VocabWrite] op=put_update id=%s user=%s changedKeys=%s',
+      id,
+      userId,
+      changedKeys.join(',') || 'none',
+    );
+    res.json({ success: true, message: '更新成功', payload_updated_at: now });
   } catch (error) {
     console.error('Update vocab error:', error);
     res.status(500).json({ error: 'Database error' });

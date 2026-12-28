@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import ReactDOM from 'react-dom';
 import { X, Sparkles, BookOpen, Brain, Plus, Trash2, Loader2, CheckCircle2, AlertCircle, FileText } from 'lucide-react';
-import { addWord, updateWord, batchAddWords } from '../services/vocabAPI';
+import { addWord, updateWord, batchAddWords, normalizeEditableExamples } from '../services/vocabAPI';
 import { runWordEnrichment, callVocabPurify } from '../services/difyAPI';
 import { playSuccess, playError, playScan } from '../utils/soundEffects';
 
@@ -27,16 +27,21 @@ export default function CustomCardModal({ onClose, onSuccess, initialText = '', 
   // ==========================================
   const [word, setWord] = useState(editWord ? editWord.word : '');
   const [category, setCategory] = useState<'business' | 'general'>(editWord ? editWord.category : 'business');
-  const [partOfSpeech, setPartOfSpeech] = useState(editWord ? (editWord.payload?.partOfSpeech || 'noun') : 'noun');
-  const [phonetic, setPhonetic] = useState(editWord ? (editWord.payload?.phonetic || '') : '');
-  const [meaning, setMeaning] = useState(editWord ? (editWord.payload?.translation_main || '') : '');
-  const [definitionEn, setDefinitionEn] = useState(editWord ? (editWord.payload?.definition_en || '') : '');
-  const [businessNote, setBusinessNote] = useState(editWord ? (editWord.payload?.business_note || '') : '');
-  const [examples, setExamples] = useState<string[]>(
-    editWord && Array.isArray(editWord.payload?.examples) && editWord.payload.examples.length > 0
-      ? editWord.payload.examples 
-      : ['']
+  const [partOfSpeech, setPartOfSpeech] = useState(
+    editWord ? (editWord.payload?.partOfSpeech || editWord.payload?.pos || 'noun') : 'noun'
   );
+  const [phonetic, setPhonetic] = useState(editWord ? (editWord.payload?.phonetic || '') : '');
+  const [meaning, setMeaning] = useState(
+    editWord ? (editWord.payload?.translation_main || editWord.payload?.meaning || editWord.payload?.meaning_zh || '') : ''
+  );
+  const [definitionEn, setDefinitionEn] = useState(editWord ? (editWord.payload?.definition_en || '') : '');
+  const [businessNote, setBusinessNote] = useState(
+    editWord ? (editWord.payload?.business_note || editWord.payload?.business_notes || '') : ''
+  );
+  const [examples, setExamples] = useState<Array<{ en: string; zh: string }>>(() => {
+    const normalized = editWord ? normalizeEditableExamples(editWord.payload) : [];
+    return normalized.length > 0 ? normalized : [{ en: '', zh: '' }];
+  });
   
   const [isPreFilling, setIsPreFilling] = useState(false);
   const [isSubmittingManual, setIsSubmittingManual] = useState(false);
@@ -74,17 +79,17 @@ export default function CustomCardModal({ onClose, onSuccess, initialText = '', 
   // ==========================================
   const handleExampleChange = (index: number, val: string) => {
     const updated = [...examples];
-    updated[index] = val;
+    updated[index] = { en: val, zh: updated[index]?.zh || '' };
     setExamples(updated);
   };
 
   const addExampleField = () => {
-    setExamples([...examples, '']);
+    setExamples([...examples, { en: '', zh: '' }]);
   };
 
   const removeExampleField = (index: number) => {
     if (examples.length === 1) {
-      setExamples(['']);
+      setExamples([{ en: '', zh: '' }]);
       return;
     }
     setExamples(examples.filter((_, i) => i !== index));
@@ -111,13 +116,19 @@ export default function CustomCardModal({ onClose, onSuccess, initialText = '', 
         setErrorMsg('AI 预填暂不可用，您可以手动填写剩余内容');
         return;
       }
-      setPartOfSpeech(enriched.partOfSpeech || 'noun');
-      setPhonetic(enriched.phonetic || '');
-      setMeaning(enriched.meaning || '');
-      setDefinitionEn(enriched.definitionEn || '');
-      setBusinessNote(enriched.businessNote || '');
+      setPartOfSpeech((prev) => (prev && prev !== 'noun' ? prev : (enriched.partOfSpeech || prev || 'noun')));
+      setPhonetic((prev) => (prev.trim() ? prev : (enriched.phonetic || '')));
+      setMeaning((prev) => (prev.trim() ? prev : (enriched.meaning || '')));
+      setDefinitionEn((prev) => (prev.trim() ? prev : (enriched.definitionEn || '')));
+      setBusinessNote((prev) => (prev.trim() ? prev : (enriched.businessNote || '')));
       if (enriched.examples && enriched.examples.length > 0) {
-        setExamples(enriched.examples.filter(e => e.trim().length > 0));
+        setExamples((prev) => {
+          if (prev.some((item) => item.en.trim().length > 0)) return prev;
+          const filled = enriched.examples
+            .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+            .map((item) => ({ en: item.trim(), zh: '' }));
+          return filled.length > 0 ? filled : prev;
+        });
       }
       playSuccess();
     } catch {
@@ -136,28 +147,47 @@ export default function CustomCardModal({ onClose, onSuccess, initialText = '', 
     setIsSubmittingManual(true);
     setErrorMsg('');
 
-    const payload = {
-      translation_main: meaning,
-      definition_en: definitionEn,
-      business_note: businessNote,
-      examples: examples.filter(ex => ex.trim().length > 0),
-      phonetic,
-      partOfSpeech,
-      source: editWord ? (editWord.payload?.source || '手动编辑闪卡') : '手动录入闪卡',
-    };
-
     try {
+      const normalizedExamples = examples
+        .map((item) => {
+          const en = String(item?.en ?? '').trim();
+          const zh = String(item?.zh ?? '').trim();
+          if (!en) return null;
+          return zh ? { en, zh } : en;
+        })
+        .filter((item): item is string | { en: string; zh: string } => item !== null);
+
+      const basePayload = editWord?.payload && typeof editWord.payload === 'object'
+        ? { ...editWord.payload }
+        : {};
+      const trimmedWord = word.trim();
+      const trimmedMeaning = meaning.trim();
+      const payload = {
+        ...basePayload,
+        word: trimmedWord,
+        translation_main: trimmedMeaning,
+        meaning: trimmedMeaning,
+        meaning_zh: trimmedMeaning,
+        definition_en: definitionEn.trim(),
+        business_note: businessNote.trim(),
+        examples: normalizedExamples,
+        example_sentences: normalizedExamples,
+        phonetic: phonetic.trim(),
+        partOfSpeech,
+        source: editWord ? (editWord.payload?.source || '手动编辑闪卡') : '手动录入闪卡',
+      };
+
       if (editWord) {
         // 调用更新接口
         await updateWord(editWord.id, {
-          word: word.trim(),
+          word: trimmedWord,
           category,
           payload,
         });
       } else {
         // 创建模式
         const res = await addWord({
-          word: word.trim(),
+          word: trimmedWord,
           dictType: 'manual_custom',
           category,
           payload,
@@ -166,7 +196,7 @@ export default function CustomCardModal({ onClose, onSuccess, initialText = '', 
         if (res.success === false && res.id) {
           // 重复卡片：提示并更新其内容
           await updateWord(res.id, {
-            word: word.trim(),
+            word: trimmedWord,
             category,
             payload,
           });
@@ -404,7 +434,7 @@ export default function CustomCardModal({ onClose, onSuccess, initialText = '', 
                       ) : (
                         <Sparkles className="w-3.5 h-3.5 text-amber-400" />
                       )}
-                      {isPreFilling ? '解密中...' : '智能预填'}
+                      {isPreFilling ? '解密中...' : (editWord ? '补全空缺' : '智能预填')}
                     </button>
                   </div>
                 </div>
@@ -530,21 +560,26 @@ export default function CustomCardModal({ onClose, onSuccess, initialText = '', 
                 </label>
                 <div className="space-y-2">
                   {examples.map((ex, idx) => (
-                    <div key={idx} className="flex gap-2 items-center">
-                      <input
-                        type="text"
-                        value={ex}
-                        onChange={(e) => handleExampleChange(idx, e.target.value)}
-                        placeholder={`例句 ${idx + 1}`}
-                        className="flex-1 bg-gray-50 border-2 border-transparent focus:border-[#FF5722]/30 rounded-xl px-4 py-2 text-sm text-[#202124] outline-none transition"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => removeExampleField(idx)}
-                        className="p-2 text-gray-500 hover:text-red-600 rounded-lg hover:bg-gray-100 transition duration-200"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                    <div key={idx} className="space-y-1">
+                      <div className="flex gap-2 items-center">
+                        <input
+                          type="text"
+                          value={ex.en}
+                          onChange={(e) => handleExampleChange(idx, e.target.value)}
+                          placeholder={`例句 ${idx + 1}`}
+                          className="flex-1 bg-gray-50 border-2 border-transparent focus:border-[#FF5722]/30 rounded-xl px-4 py-2 text-sm text-[#202124] outline-none transition"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => removeExampleField(idx)}
+                          className="p-2 text-gray-500 hover:text-red-600 rounded-lg hover:bg-gray-100 transition duration-200"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                      {ex.zh ? (
+                        <div className="pl-4 text-[11px] text-slate-400">原译文：{ex.zh}</div>
+                      ) : null}
                     </div>
                   ))}
                 </div>

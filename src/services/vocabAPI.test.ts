@@ -133,6 +133,9 @@ test('buildVocabPayloadFromDict 写入 {en,zh} 例句且不带 senses', async ()
     { word: 'bug', preserveExamples: true }
   );
   assert.deepEqual(preserved.examples, [{ en: 'keep me', zh: '保留' }]);
+  assert.equal(preserved.meaning, '旧义');
+  assert.equal(preserved.translation_main, '旧义');
+  assert.equal(preserved.meaning_zh, '旧义');
   assert.ok(Array.isArray(preserved.synonyms));
 
   const fp1 = vocabSyncFingerprint(payload);
@@ -266,5 +269,75 @@ test('getMemoryAids 与 enrichMemory 必须携带 userId（query/body + x-user-i
   } finally {
     globalThis.fetch = originalFetch;
     Object.defineProperty(globalThis, 'localStorage', { value: prev, configurable: true });
+  }
+});
+
+test('dictionary_query_sync 自动补全绝不覆盖手填释义、例句与 source', async () => {
+  const { buildVocabPayloadFromDict } = await import('./vocabAPI');
+  const word = '[TEST-QA] 261228043252 vocabulary';
+  const oldPayload = {
+    translation_main: '[TEST-QA] 261228043252 持久化测试',
+    source: '手动录入闪卡',
+    examples: ['[TEST-QA] example'],
+  };
+  for (const translation_main of ['', '   ', '词汇；词汇量；词汇表']) {
+    const next = buildVocabPayloadFromDict(
+      {
+        headword: word,
+        translation_main,
+        phonetic: '/vəˈkæbjəleri/',
+        synonyms: ['lexicon'],
+      },
+      oldPayload,
+      { word, source: 'dictionary_query_sync', preserveExamples: true },
+    );
+    assert.equal(next.translation_main, oldPayload.translation_main);
+    assert.equal(next.meaning, oldPayload.translation_main);
+    assert.equal(next.meaning_zh, oldPayload.translation_main);
+    assert.equal(next.examples[0].en, '[TEST-QA] example');
+    assert.equal(next.source, '手动录入闪卡');
+    assert.equal(next.enriched_by, 'dictionary_query_sync');
+    assert.equal(next.phonetic, '/vəˈkæbjəleri/');
+    assert.deepEqual(next.synonyms, ['lexicon']);
+  }
+});
+
+test('isManualCustomVocab 与 normalizeEditableExamples 兼容双格式例句', async () => {
+  const { isManualCustomVocab, normalizeEditableExamples } = await import('./vocabAPI');
+  assert.equal(isManualCustomVocab({ dict_type: 'manual_custom', payload: {} }), true);
+  assert.equal(isManualCustomVocab({ dict_type: 'en_zh_bidirectional', payload: { source: '手动录入闪卡' } }), true);
+  assert.equal(isManualCustomVocab({ dict_type: 'en_zh_bidirectional', payload: { source: 'Dictionary Panel' } }), false);
+
+  assert.deepEqual(
+    normalizeEditableExamples({ examples: ['Sentence A.'] }),
+    [{ en: 'Sentence A.', zh: '' }],
+  );
+  assert.deepEqual(
+    normalizeEditableExamples({ examples: [{ en: 'Sentence B.', zh: '例句 B' }] }),
+    [{ en: 'Sentence B.', zh: '例句 B' }],
+  );
+  assert.deepEqual(
+    normalizeEditableExamples({ examples: [], example_sentences: [{ en: 'Fallback.', zh: '回退' }] }),
+    [{ en: 'Fallback.', zh: '回退' }],
+  );
+});
+
+test('updateWordPayload 携带 mode 与 expectedUpdatedAt，遇到 409 返回 conflict 而不抛错', async () => {
+  const { updateWordPayload } = await import('./vocabAPI');
+  const originalFetch = globalThis.fetch;
+  let capturedBody: any = null;
+  globalThis.fetch = async (_input, init) => {
+    capturedBody = init?.body ? JSON.parse(String(init.body)) : null;
+    return new Response(JSON.stringify({ success: false, error: 'stale_write', conflict: true, currentUpdatedAt: 200 }), { status: 409 });
+  };
+  try {
+    const res = await updateWordPayload('w-1', { meaning: 'x' }, { mode: 'enrich_only', expectedUpdatedAt: 100 });
+    assert.equal(capturedBody.mode, 'enrich_only');
+    assert.equal(capturedBody.expectedUpdatedAt, 100);
+    assert.equal(res.success, false);
+    assert.equal(res.conflict, true);
+    assert.equal(res.payload_updated_at, 200);
+  } finally {
+    globalThis.fetch = originalFetch;
   }
 });

@@ -24,6 +24,7 @@ export interface VocabEntry {
   interval_days: number;
   next_review_date: number;
   last_review_date: number | null;
+  payload_updated_at?: number;
   review_history: Array<{ date: number; quality: number }>;
   /** 轻量列表标记：需按需 getVocabItem 补全 */
   _light?: boolean;
@@ -245,8 +246,28 @@ function normalizeExampleList(list: unknown): { en: string; zh: string }[] {
   return list.map(normalizeExamplePair).filter(Boolean) as { en: string; zh: string }[];
 }
 
+/** 判断是否为手工自制词卡（避免查看时触发后台词典轮询覆写） */
+export function isManualCustomVocab(entry?: { dict_type?: string | null; payload?: any } | null): boolean {
+  if (!entry) return false;
+  if (entry.dict_type === 'manual_custom') return true;
+  const src = typeof entry.payload?.source === 'string' ? entry.payload.source : '';
+  return src.includes('手动');
+}
+
+/** 将生词本 payload 中的例句统一转为编辑表单可安全绑定的 { en, zh }[] */
+export function normalizeEditableExamples(payload: any): Array<{ en: string; zh: string }> {
+  if (!payload || typeof payload !== 'object') return [];
+  const raw = Array.isArray(payload.examples) && payload.examples.length > 0
+    ? payload.examples
+    : (Array.isArray(payload.example_sentences) ? payload.example_sentences : []);
+  return normalizeExampleList(raw);
+}
+
 /**
- * 将词典查询 payload 转为生词本存储结构：Cambridge 字段优先，Dify 仅补缺；
+ * 将词典查询 payload 转为生词本存储结构：
+ * - 新建收录（无已有内容或显式 overwriteExisting=true）：Cambridge 字段优先，Dify 仅补缺；
+ * - 已有内容补全/自动同步（preferExistingText / dictionary_query_sync / preserveExamples / 手工卡）：
+ *   已有非空人工文本、来源与例句绝对优先，词典仅填空缺；
  * 保留已有矩阵/记忆等扩展字段；剥离 raw_markdown / senses 等不写入生词本的字段。
  * examplesOverride：用户编辑后的「Cambridge 例句」可见列表（仅收录/更新时写入）。
  */
@@ -259,6 +280,10 @@ export function buildVocabPayloadFromDict(
     examplesOverride?: Array<{ en?: string; zh?: string } | string> | null;
     /** 已收录自动补全时保留生词本已有例句，避免覆盖用户编辑 */
     preserveExamples?: boolean;
+    /** 已有非空文本字段优先，词典仅填空缺 */
+    preferExistingText?: boolean;
+    /** 显式允许用词典值覆盖已有文本字段 */
+    overwriteExisting?: boolean;
   }
 ): Record<string, any> {
   const d = (dictPayload && typeof dictPayload === 'object') ? dictPayload as Record<string, any> : {};
@@ -269,9 +294,22 @@ export function buildVocabPayloadFromDict(
   // Cambridge 详情折叠区不写入生词本
   delete ex.senses;
 
+  const hasExisting = existing && typeof existing === 'object' && Object.keys(existing).length > 0;
+  const preserveExistingText = !meta?.overwriteExisting && Boolean(
+    meta?.preferExistingText
+    || meta?.source === 'dictionary_query_sync'
+    || meta?.preserveExamples
+    || (hasExisting && typeof ex.source === 'string' && ex.source.includes('手动'))
+  );
+
   const fillList = (key: string) => {
     const cur = d[key];
     const seed = ex[key];
+    if (preserveExistingText) {
+      if (Array.isArray(seed) && seed.length > 0) return seed;
+      if (Array.isArray(cur) && cur.length > 0) return cur;
+      return Array.isArray(seed) ? seed : (Array.isArray(cur) ? cur : []);
+    }
     if (Array.isArray(cur) && cur.length > 0) return cur;
     if (Array.isArray(seed) && seed.length > 0) return seed;
     return Array.isArray(cur) ? cur : (Array.isArray(seed) ? seed : []);
@@ -283,19 +321,33 @@ export function buildVocabPayloadFromDict(
     return b ? (fallback as string) : (typeof primary === 'string' ? primary : (typeof fallback === 'string' ? fallback : ''));
   };
 
-  const meaning = fillText(
-    d.translation_main || d.meaning_zh || d.meaning,
-    ex.meaning || ex.translation_main || ex.meaning_zh
-  );
-  const definitionEn = fillText(
-    (Array.isArray(d.definitions_en) && d.definitions_en[0])
-      || d.senses?.[0]?.definition_en
-      || d.definition_en,
-    ex.definition_en
-  );
+  const dictMeaning = d.translation_main || d.meaning_zh || d.meaning;
+  const existingMeaning = ex.meaning || ex.translation_main || ex.meaning_zh;
+  const meaning = preserveExistingText
+    ? fillText(existingMeaning, dictMeaning)
+    : fillText(dictMeaning, existingMeaning);
+
+  const dictDefEn = (Array.isArray(d.definitions_en) && d.definitions_en[0])
+    || d.senses?.[0]?.definition_en
+    || d.definition_en;
+  const definitionEn = preserveExistingText
+    ? fillText(ex.definition_en, dictDefEn)
+    : fillText(dictDefEn, ex.definition_en);
+
+  const phonetic = preserveExistingText
+    ? fillText(ex.phonetic, d.phonetic)
+    : fillText(d.phonetic, ex.phonetic);
+
+  const partOfSpeech = preserveExistingText
+    ? fillText(ex.partOfSpeech || ex.pos, d.pos || d.partOfSpeech)
+    : fillText(d.pos || d.partOfSpeech, ex.partOfSpeech || ex.pos);
+
+  const businessNote = preserveExistingText
+    ? fillText(ex.business_note || ex.business_notes, d.business_notes || d.business_note)
+    : fillText(d.business_notes || d.business_note, ex.business_note || ex.business_notes);
 
   let examples = normalizeExampleList(meta?.examplesOverride);
-  if (examples.length === 0 && meta?.preserveExamples) {
+  if (examples.length === 0 && (meta?.preserveExamples || preserveExistingText)) {
     examples = normalizeExampleList(ex.examples?.length ? ex.examples : ex.example_sentences);
   }
   if (examples.length === 0) {
@@ -309,16 +361,21 @@ export function buildVocabPayloadFromDict(
     }
   }
 
+  const existingSource = typeof ex.source === 'string' && ex.source.trim() ? ex.source : '';
+  const source = preserveExistingText && existingSource
+    ? existingSource
+    : (meta?.source || ex.source || 'dictionary');
+
   const out: Record<string, any> = {
     ...ex,
     word: meta?.word || d.headword || ex.word || '',
-    phonetic: fillText(d.phonetic, ex.phonetic),
-    partOfSpeech: fillText(d.pos || d.partOfSpeech, ex.partOfSpeech || ex.pos),
+    phonetic,
+    partOfSpeech,
     meaning,
     translation_main: meaning,
     meaning_zh: meaning,
     definition_en: definitionEn,
-    level: fillText(d.level, ex.level),
+    level: preserveExistingText ? fillText(ex.level, d.level) : fillText(d.level, ex.level),
     examples,
     example_sentences: examples,
     idioms: fillList('idioms'),
@@ -326,11 +383,16 @@ export function buildVocabPayloadFromDict(
     antonyms: fillList('antonyms'),
     collocations: fillList('collocations'),
     business_examples: fillList('business_examples'),
-    etymology: fillText(d.etymology, ex.etymology),
-    business_note: fillText(d.business_notes || d.business_note, ex.business_note || ex.business_notes),
-    direction_resolved: fillText(d.direction_resolved, ex.direction_resolved) || 'en_to_zh',
-    source: meta?.source || ex.source || 'dictionary',
+    etymology: preserveExistingText ? fillText(ex.etymology, d.etymology) : fillText(d.etymology, ex.etymology),
+    business_note: businessNote,
+    direction_resolved: preserveExistingText
+      ? (fillText(ex.direction_resolved, d.direction_resolved) || 'en_to_zh')
+      : (fillText(d.direction_resolved, ex.direction_resolved) || 'en_to_zh'),
+    source,
   };
+  if (preserveExistingText && existingSource && meta?.source && meta.source !== existingSource) {
+    out.enriched_by = meta.source;
+  }
   // 供后端 mergeCambridgeWithDify 使用；展示层仍用扁平字段，不依赖 senses/raw_markdown
   if (d.cambridge_raw && typeof d.cambridge_raw === 'object') {
     out.cambridge_raw = d.cambridge_raw;
@@ -644,12 +706,63 @@ export async function addWordEnriched(params: {
 /** 更新词条 payload */
 export async function updateWordPayload(
   wordId: string,
-  newPayload: any
-): Promise<{ success: boolean; message?: string }> {
-  return request(`/update_payload/${wordId}`, {
-    method: 'PATCH',
-    body: JSON.stringify({ payload: newPayload }),
-  });
+  newPayload: any,
+  options?: { mode?: 'enrich_only' | 'replace'; expectedUpdatedAt?: number }
+): Promise<{
+  success: boolean;
+  message?: string;
+  conflict?: boolean;
+  unchanged?: boolean;
+  payload_updated_at?: number;
+  changedKeys?: string[];
+}> {
+  const path = `/update_payload/${encodeURIComponent(wordId)}`;
+  const body = {
+    payload: newPayload,
+    ...(options?.mode ? { mode: options.mode } : {}),
+    ...(options?.expectedUpdatedAt != null ? { expectedUpdatedAt: options.expectedUpdatedAt } : {}),
+  };
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 15000);
+  const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  try {
+    const res = await fetch(`${API_BASE}${path}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-user-id': getAppUserId(),
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    const durationMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
+    recordL1Response(`Vocab API ${path}`, durationMs, res.ok || res.status === 409);
+    if (res.status === 409) {
+      const conflictData = await res.json().catch(() => ({}));
+      return {
+        success: false,
+        conflict: true,
+        payload_updated_at: conflictData?.currentUpdatedAt,
+        message: conflictData?.error || 'stale_write',
+      };
+    }
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      console.error('[vocabAPI] Vocab request HTTP error:', path, res.status, err);
+      throw new Error(err.error || `HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    interceptOutputText(data);
+    return data;
+  } catch (err: any) {
+    const isAbort = err?.name === 'AbortError';
+    if (!isAbort) {
+      console.error('[vocabAPI] updateWordPayload exception:', path, err);
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
+  }
 }
 
 /** 全面修改词条（支持修改单词、分区及详细 payload） */

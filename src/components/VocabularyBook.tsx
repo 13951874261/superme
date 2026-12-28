@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback, useRef, memo } from 'react';
 
-import { BookMarked, RefreshCw, Trash2, Brain, ChevronRight, AlertCircle, RotateCcw, FastForward, Rewind, CheckCircle2, Pencil } from 'lucide-react';
+import { BookMarked, RefreshCw, Trash2, Brain, ChevronRight, AlertCircle, RotateCcw, FastForward, Rewind, CheckCircle2, Pencil, Sparkles, Loader2 } from 'lucide-react';
 import SpeakButton from './SpeakButton';
 import {
   getStats,
@@ -10,6 +10,10 @@ import {
   deleteWord,
   manualIntervention,
   getEbbinghausData,
+  updateWordPayload,
+  buildVocabPayloadFromDict,
+  isManualCustomVocab,
+  vocabSyncFingerprint,
   VocabEntry,
   VocabStats,
   EbbinghausData,
@@ -17,6 +21,8 @@ import {
   readReviewLightCache,
   writeReviewLightCache,
 } from '../services/vocabAPI';
+import { runWordEnrichment } from '../services/difyAPI';
+import { showToast } from './Toast';
 import { loadExpandedVocab } from '../services/vocabLoadCoordinator';
 import FlashCard from './FlashCard';
 import CustomCardModal from './CustomCardModal';
@@ -32,14 +38,16 @@ const ROW_ESTIMATE_H = 92;
 // ==========================================
 interface InlineWordDetailProps {
   word: VocabEntry;
+  onWordUpdated?: (updated: VocabEntry) => void;
 }
 
-function InlineWordDetail({ word }: InlineWordDetailProps) {
+function InlineWordDetail({ word, onWordUpdated }: InlineWordDetailProps) {
   const [activeTab, setActiveTab] = useState<'definition' | 'memory' | 'ebbinghaus'>('definition');
   const [ebbinghausData, setEbbinghausData] = useState<EbbinghausData | null>(null);
   const [ebbLoading, setEbbLoading] = useState(false);
   const [ebbError, setEbbError] = useState<string | null>(null);
   const [fullWord, setFullWord] = useState<VocabEntry>(word);
+  const [enrichBusy, setEnrichBusy] = useState(false);
 
   useEffect(() => {
     setFullWord(word);
@@ -70,6 +78,70 @@ function InlineWordDetail({ word }: InlineWordDetailProps) {
 
   const payload = fullWord.payload || {};
   const translation = getWordTranslation(fullWord);
+  const isManual = isManualCustomVocab(fullWord);
+  const existingExamples = Array.isArray(payload.examples) && payload.examples.length > 0
+    ? payload.examples
+    : (Array.isArray(payload.example_sentences) ? payload.example_sentences : []);
+  const hasMissingEnrichFields = (
+    !String(payload.phonetic || '').trim()
+    || !String(payload.definition_en || '').trim()
+    || !String(payload.business_note || payload.business_notes || '').trim()
+    || existingExamples.length === 0
+  );
+
+  const handleManualEnrich = async () => {
+    if (enrichBusy) return;
+    setEnrichBusy(true);
+    try {
+      const latest = await getVocabItem(word.id);
+      const existing = latest?.payload && typeof latest.payload === 'object' ? latest.payload : {};
+      const theme = latest.category === 'business' ? '政商务沟通' : '全场景日常沟通';
+      const enriched = await runWordEnrichment(latest.word, theme);
+      const dictPatch = {
+        headword: enriched.word || latest.word,
+        phonetic: enriched.phonetic,
+        pos: enriched.partOfSpeech,
+        meaning_zh: enriched.meaning,
+        definition_en: enriched.definitionEn,
+        business_notes: enriched.businessNote,
+        example_sentences: enriched.examples,
+      };
+      const beforeFp = vocabSyncFingerprint(existing);
+      const next = buildVocabPayloadFromDict(dictPatch, existing, {
+        word: latest.word,
+        source: 'manual_enrich',
+        preserveExamples: true,
+        preferExistingText: true,
+      });
+      const afterFp = vocabSyncFingerprint(next);
+      const res = await updateWordPayload(latest.id, next, {
+        mode: 'enrich_only',
+        expectedUpdatedAt: latest.payload_updated_at,
+      });
+      if (res?.conflict) {
+        showToast({ message: '词条已有较新编辑，请重新打开后再补全', type: 'warning' });
+        return;
+      }
+      if (res?.unchanged || beforeFp === afterFp) {
+        showToast({ message: '当前没有可补全的空缺字段（已保留原有手填内容）', type: 'info' });
+        return;
+      }
+      const updatedEntry: VocabEntry = {
+        ...latest,
+        _light: false,
+        payload: next,
+        payload_updated_at: res.payload_updated_at ?? latest.payload_updated_at,
+      };
+      setFullWord(updatedEntry);
+      onWordUpdated?.(updatedEntry);
+      showToast({ message: '已按“仅填空缺”补全字段，原有手填内容未改动', type: 'success' });
+    } catch (err) {
+      console.warn('[VocabularyBook] AI 补全空缺失败:', err);
+      showToast({ message: 'AI 补全暂不可用，原有内容未受影响', type: 'error' });
+    } finally {
+      setEnrichBusy(false);
+    }
+  };
 
   return (
     <div className="bg-slate-50/70 border-t border-slate-100 p-4 space-y-3 cursor-default" onClick={(e) => e.stopPropagation()}>
@@ -124,6 +196,23 @@ function InlineWordDetail({ word }: InlineWordDetailProps) {
               </div>
               );
             })()}
+
+            {(isManual || hasMissingEnrichFields) && (
+              <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
+                <span className="text-[10px] text-slate-400">
+                  {isManual ? '手工词卡已开启保护，不会自动覆盖' : '存在可补全空缺字段'}
+                </span>
+                <button
+                  type="button"
+                  disabled={enrichBusy}
+                  onClick={() => { void handleManualEnrich(); }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#FF5722]/30 text-[#FF5722] bg-white hover:bg-[#FF5722]/5 text-[10px] font-bold transition disabled:opacity-50 shrink-0 cursor-pointer"
+                >
+                  {enrichBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
+                  {enrichBusy ? '补全中...' : 'AI 补全空缺'}
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -171,6 +260,7 @@ function VocabularyBookComponent({ embedded = false }: { embedded?: boolean }) {
   const [showFlashCard, setShowFlashCard] = useState(false);
   const [showCustomCardModal, setShowCustomCardModal] = useState(false);
   const [editingWord, setEditingWord] = useState<VocabEntry | null>(null);
+  const [loadingEditId, setLoadingEditId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [exportHint, setExportHint] = useState<string | null>(null);
 
@@ -191,9 +281,12 @@ function VocabularyBookComponent({ embedded = false }: { embedded?: boolean }) {
     }
   }, [vocabTab]);
 
-  const loadWords = useCallback(async (page = 1, category = vocabTab) => {
+  const loadWords = useCallback(async (page = 1, category = vocabTab, options?: { preserveExpanded?: boolean }) => {
+    const preserveExpanded = Boolean(options?.preserveExpanded);
     setIsLoading(true);
-    setExpandedWordId(null);
+    if (!preserveExpanded) {
+      setExpandedWordId(null);
+    }
     try {
       const cached = readReviewLightCache(category);
       if (cached) setDueWords(cached);
@@ -205,14 +298,17 @@ function VocabularyBookComponent({ embedded = false }: { embedded?: boolean }) {
         () => getReviewWords(category, { light: true }).catch(() => [])
       );
       setWords(list.items);
+      if (preserveExpanded) {
+        setExpandedWordId((prev) => (prev && list.items.some((item) => item.id === prev) ? prev : null));
+      }
       if (typeof list.total === 'number') setTotalWords(list.total);
       if (Array.isArray(review)) {
         setDueWords(review);
         writeReviewLightCache(category, review);
       }
       setError('');
-      // 翻页后滚动回顶部
-      if (listRef.current) listRef.current.scrollTop = 0;
+      // 翻页或主动重载后滚动回顶部；后台刷新保留当前位置与展开态
+      if (!preserveExpanded && listRef.current) listRef.current.scrollTop = 0;
     } catch (err) {
       // I6：HTTP 400/失败不当成「空词表」静默成功
       console.warn('[VocabularyBook] loadWords failed:', err);
@@ -241,7 +337,7 @@ function VocabularyBookComponent({ embedded = false }: { embedded?: boolean }) {
       clearReviewLightCache(vocabTab);
       loadStats();
       if (isExpanded) {
-        loadWords(currentPage, vocabTab);
+        loadWords(currentPage, vocabTab, { preserveExpanded: true });
       } else {
         getReviewWords(vocabTab, { light: true })
           .then((review) => {
@@ -316,9 +412,27 @@ function VocabularyBookComponent({ embedded = false }: { embedded?: boolean }) {
   };
 
   const handleWordClick = (word: VocabEntry) => {
-    setExpandedWordId(prev => prev === word.id ? null : word.id);
-    const event = new CustomEvent('vocab-view', { detail: word });
-    window.dispatchEvent(event);
+    const willOpen = expandedWordId !== word.id;
+    setExpandedWordId(willOpen ? word.id : null);
+    if (willOpen && !isManualCustomVocab(word)) {
+      const event = new CustomEvent('vocab-view', { detail: word });
+      window.dispatchEvent(event);
+    }
+  };
+
+  const handleOpenEdit = async (word: VocabEntry, e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (loadingEditId) return;
+    setLoadingEditId(word.id);
+    try {
+      const fullItem = await getVocabItem(word.id);
+      setEditingWord({ ...fullItem, _light: false });
+    } catch (err) {
+      console.warn('[VocabularyBook] 读取完整词条失败:', err);
+      showToast({ message: '读取完整词条失败，为保护原有内容已取消编辑，请重试', type: 'error' });
+    } finally {
+      setLoadingEditId(null);
+    }
   };
 
   const handleReviewDone = () => {
@@ -580,10 +694,13 @@ function VocabularyBookComponent({ embedded = false }: { embedded?: boolean }) {
                             <div className="flex bg-white/95 shadow-sm border border-gray-100 rounded-lg overflow-hidden mr-1.5 backdrop-blur-sm">
                               <button
                                 title="编辑"
-                                onClick={(e) => { e.stopPropagation(); setEditingWord(word); }}
-                                className="px-1.5 py-1 text-gray-400 hover:bg-orange-50 hover:text-[#FF5722] transition border-r border-gray-100"
+                                disabled={loadingEditId === word.id}
+                                onClick={(e) => { void handleOpenEdit(word, e); }}
+                                className="px-1.5 py-1 text-gray-400 hover:bg-orange-50 hover:text-[#FF5722] transition border-r border-gray-100 disabled:opacity-50"
                               >
-                                <Pencil className="w-3.5 h-3.5" />
+                                {loadingEditId === word.id
+                                  ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  : <Pencil className="w-3.5 h-3.5" />}
                               </button>
                               <button
                                 title="重新学习（第一节点）"
@@ -626,7 +743,12 @@ function VocabularyBookComponent({ embedded = false }: { embedded?: boolean }) {
                       </div>
 
                       {isOpened && (
-                        <InlineWordDetail word={word} />
+                        <InlineWordDetail
+                          word={word}
+                          onWordUpdated={(updated) => {
+                            setWords((prev) => prev.map((item) => (item.id === updated.id ? { ...item, ...updated, _light: false } : item)));
+                          }}
+                        />
                       )}
                     </div>
                   );
@@ -785,8 +907,9 @@ function VocabularyBookComponent({ embedded = false }: { embedded?: boolean }) {
           onClose={() => setEditingWord(null)}
           onSuccess={() => {
             setEditingWord(null);
+            clearReviewLightCache(vocabTab);
             loadStats();
-            if (isExpanded) loadWords();
+            if (isExpanded) loadWords(currentPage, vocabTab, { preserveExpanded: true });
             window.dispatchEvent(new Event('vocab-updated'));
           }}
         />
