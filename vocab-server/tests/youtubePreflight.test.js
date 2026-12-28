@@ -38,4 +38,21 @@ const serverSource = fs.readFileSync(path.join(__dirname, '../server.js'), 'utf8
 assert.match(serverSource, /youtube-preflight/, 'server must expose youtube preflight route');
 assert.match(serverSource, /youtube-config/, 'server must expose youtube config route');
 
+// 一键配置脚本必须复用已认证 SSH 通道，不得对受 requireAuth 保护的路由发起无认证 HTTP 请求
+const oneClickPs1 = fs.readFileSync(
+  path.join(__dirname, '../scripts/windows/setup-youtube-oneclick.ps1'),
+  'utf8',
+);
+assert.doesNotMatch(oneClickPs1, /curl\.exe.*youtube-config/, 'one-click script must not POST youtube-config without auth');
+assert.doesNotMatch(oneClickPs1, /Invoke-RestMethod.*youtube-preflight/, 'one-click script must not GET youtube-preflight without auth');
+assert.match(oneClickPs1, /python3 -/, 'one-click script must upload config via SSH stdin python3');
+assert.match(oneClickPs1, /youtube\.runtime\.json/, 'one-click script must write youtube.runtime.json');
+assert.match(oneClickPs1, /youtube\.cookies\.txt/, 'one-click script must write youtube.cookies.txt');
+assert.match(oneClickPs1, /runYoutubePreflight/, 'one-click script must invoke runYoutubePreflight via SSH');
+
+// systemd ProtectSystem=strict 需放行 config 与 secrets 写权限
+const serviceSrc = fs.readFileSync(path.join(__dirname, '../../super-agent-vocab.service'), 'utf8');
+assert.match(serviceSrc, /ReadWritePaths=.*\/var\/www\/super-agent\/vocab-server\/config/, 'service ReadWritePaths must include vocab-server/config');
+assert.match(serviceSrc, /ReadWritePaths=.*\/var\/www\/super-agent\/vocab-server\/secrets/, 'service ReadWritePaths must include vocab-server/secrets');
+
 console.log('youtubePreflight tests passed');

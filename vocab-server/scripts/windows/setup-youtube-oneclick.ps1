@@ -90,6 +90,20 @@ function Test-LocalProxy {
   throw 'Local proxy not found. Open Clash first (port 7897).'
 }
 
+function Invoke-RemotePython([string]$PlinkPath, [string]$PythonCode) {
+  $normalized = $PythonCode -replace "`r`n", "`n"
+  $output = $normalized | & $PlinkPath -hostkey $HostKey -pw $SSHPassword -batch $ServerHost "python3 -" 2>&1
+  $exitCode = $LASTEXITCODE
+  $text = ($output | ForEach-Object { $_.ToString() }) -join "`n"
+  if ($exitCode -ne 0) {
+    if ($text -match 'Access denied|Unable to authenticate|FATAL ERROR') {
+      throw ("SSH auth/connection failed. Check or delete cached password file: {0}`n(Note: fail2ban is active on server, avoid retrying wrong password.)`nDetail: {1}" -f $ConfigPath, $text)
+    }
+    throw ("Remote python failed (exit {0}): {1}" -f $exitCode, $text)
+  }
+  return $text.Trim()
+}
+
 function Start-Tunnel([string]$PlinkPath) {
   Write-Step 'Start SSH reverse tunnel (keep window minimized)'
   $existing = Get-Process plink -ErrorAction SilentlyContinue
@@ -105,9 +119,12 @@ function Start-Tunnel([string]$PlinkPath) {
     '-R', $tunnelSpec,
     $ServerHost
   )
-  Start-Process -FilePath $PlinkPath -ArgumentList $plinkArgs -WindowStyle Minimized | Out-Null
+  $proc = Start-Process -FilePath $PlinkPath -ArgumentList $plinkArgs -WindowStyle Minimized -PassThru
   Start-Sleep -Seconds 3
-  Write-Host '  Tunnel started' -ForegroundColor Green
+  if ($proc.HasExited) {
+    throw ('SSH tunnel exited immediately (code {0}). Check SSH password in {1} and network (note: server has fail2ban).' -f $proc.ExitCode, $ConfigPath)
+  }
+  Write-Host ('  Tunnel started (PID {0})' -f $proc.Id) -ForegroundColor Green
 }
 
 function Export-Cookies {
@@ -135,63 +152,93 @@ function Export-Cookies {
   Write-Host "  Exported: $CookiesOut" -ForegroundColor Green
 }
 
-function Upload-Config {
-  Write-Step 'Upload config to server'
+function Upload-Config([string]$PlinkPath) {
+  Write-Step 'Upload config to server (over SSH)'
   $proxy = "http://127.0.0.1:$RemoteProxyPort"
-  $uri = "$SiteUrl/api/materials/youtube-config"
+  $cookiesB64 = [Convert]::ToBase64String([System.IO.File]::ReadAllBytes($CookiesOut))
 
-  $curlExe = Get-Command curl.exe -ErrorAction SilentlyContinue
-  if ($curlExe) {
-    $raw = & curl.exe -sS -X POST $uri -F "proxy=$proxy" -F "cookies=@$CookiesOut;type=text/plain"
-    if ($LASTEXITCODE -ne 0) {
-      throw ('upload failed (curl exit {0})' -f $LASTEXITCODE)
-    }
-    $resp = $raw | ConvertFrom-Json
-  } else {
-    Add-Type -AssemblyName System.Net.Http
-    $client = New-Object System.Net.Http.HttpClient
-    try {
-      $content = New-Object System.Net.Http.MultipartFormDataContent
-      $null = $content.Add([System.Net.Http.StringContent]::new($proxy), 'proxy')
-      $fileStream = [System.IO.File]::OpenRead($CookiesOut)
-      try {
-        $fileContent = New-Object System.Net.Http.StreamContent($fileStream)
-        $fileContent.Headers.ContentType = [System.Net.Http.Headers.MediaTypeHeaderValue]::Parse('text/plain')
-        $null = $content.Add($fileContent, 'cookies', [IO.Path]::GetFileName($CookiesOut))
-        $task = $client.PostAsync($uri, $content)
-        $task.Wait() | Out-Null
-        $response = $task.Result
-        $body = $response.Content.ReadAsStringAsync().Result
-        if (-not $response.IsSuccessStatusCode) {
-          throw ('upload failed HTTP {0}: {1}' -f [int]$response.StatusCode, $body)
-        }
-        $resp = $body | ConvertFrom-Json
-      } finally {
-        $fileStream.Close()
-      }
-    } finally {
-      $client.Dispose()
-    }
-  }
+  $py = @"
+import base64, json, os, tempfile
 
-  if (-not $resp.success) { throw 'server config failed' }
+api_root = "/var/www/super-agent/vocab-server"
+secrets_dir = os.path.join(api_root, "secrets")
+config_dir = os.path.join(api_root, "config")
+cookies_path = os.path.join(secrets_dir, "youtube.cookies.txt")
+config_path = os.path.join(config_dir, "youtube.runtime.json")
+
+os.makedirs(secrets_dir, mode=0o700, exist_ok=True)
+os.chmod(secrets_dir, 0o700)
+os.makedirs(config_dir, mode=0o755, exist_ok=True)
+
+cookies_bytes = base64.b64decode("$cookiesB64")
+fd, tmp_cookies = tempfile.mkstemp(dir=secrets_dir, prefix=".yt_cookies_")
+try:
+    with os.fdopen(fd, "wb") as f:
+        f.write(cookies_bytes)
+    os.chmod(tmp_cookies, 0o600)
+    os.replace(tmp_cookies, cookies_path)
+except Exception:
+    if os.path.exists(tmp_cookies):
+        os.unlink(tmp_cookies)
+    raise
+
+current = {}
+if os.path.isfile(config_path):
+    try:
+        with open(config_path, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+            if isinstance(loaded, dict):
+                current = loaded
+    except Exception:
+        current = {}
+
+current["proxy"] = "$proxy"
+current["cookiesFile"] = cookies_path
+
+fd2, tmp_cfg = tempfile.mkstemp(dir=config_dir, prefix=".yt_cfg_")
+try:
+    with os.fdopen(fd2, "w", encoding="utf-8") as f:
+        json.dump(current, f, indent=2, ensure_ascii=False)
+    os.chmod(tmp_cfg, 0o600)
+    os.replace(tmp_cfg, config_path)
+except Exception:
+    if os.path.exists(tmp_cfg):
+        os.unlink(tmp_cfg)
+    raise
+
+print(json.dumps({"success": True, "proxy": current["proxy"], "cookiesFile": cookies_path}))
+"@
+
+  $raw = Invoke-RemotePython $PlinkPath $py
+  $resp = $raw | ConvertFrom-Json
+  if (-not $resp.success) { throw ("server config failed: {0}" -f $raw) }
   Write-Host "  Proxy: $proxy" -ForegroundColor Green
-  Write-Host '  Cookies uploaded' -ForegroundColor Green
+  Write-Host ('  Cookies uploaded: {0}' -f $resp.cookiesFile) -ForegroundColor Green
   return $resp
 }
 
-function Wait-Ready {
-  Write-Step 'Wait for server preflight ready'
+function Wait-Ready([string]$PlinkPath) {
+  Write-Step 'Wait for server preflight ready (over SSH)'
+  $py = @'
+import subprocess, sys
+cmd = ["node", "-e", "const { runYoutubePreflight } = require('/var/www/super-agent/vocab-server/services/youtubePreflight'); console.log(JSON.stringify(runYoutubePreflight({ probe: false })));"]
+p = subprocess.run(cmd, capture_output=True, text=True)
+if p.returncode != 0:
+    sys.stderr.write(p.stderr or p.stdout)
+    sys.exit(p.returncode)
+print(p.stdout.strip())
+'@
   for ($i = 0; $i -lt 12; $i++) {
     try {
-      $resp = Invoke-RestMethod -Uri "$SiteUrl/api/materials/youtube-preflight" -Method Get
+      $raw = Invoke-RemotePython $PlinkPath $py
+      $resp = $raw | ConvertFrom-Json
       if ($resp.ready) {
         Write-Host '  YouTube preflight ready!' -ForegroundColor Green
         return $true
       }
       Write-Host ('  waiting... proxy={0} cookies={1}' -f $resp.checks.proxy.ok, $resp.checks.cookies.ok)
     } catch {
-      Write-Host ('  retry {0}/12' -f ($i + 1))
+      Write-Host ('  retry {0}/12 ({1})' -f ($i + 1), $_.Exception.Message)
     }
     Start-Sleep -Seconds 3
   }
@@ -215,14 +262,14 @@ try {
     }
     'cookies' {
       Export-Cookies
-      Upload-Config | Out-Null
+      Upload-Config $plink | Out-Null
     }
     default {
       Test-LocalProxy
       Start-Tunnel $plink
       Export-Cookies
-      Upload-Config | Out-Null
-      $ok = Wait-Ready
+      Upload-Config $plink | Out-Null
+      $ok = Wait-Ready $plink
       if ($ok) {
         Write-Host ''
         Write-Host 'Done! Open the site and click preflight check.' -ForegroundColor Green
