@@ -213,15 +213,17 @@ if ($UsePuTTY) {
 
 function Invoke-RemoteCommand {
     param([string]$Command)
+    $NormalizedCommand = $Command -replace "`r`n", "`n"
+    $EncodedCommand = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($NormalizedCommand))
+    $RemoteWrapper = "echo $EncodedCommand | base64 -d | bash"
     if ($UsePuTTY) {
         if ($PlainPassword) {
-            & $Plink @HostKeyOptions -pw $PlainPassword -batch $ServerHost $Command
+            & $Plink @HostKeyOptions -pw $PlainPassword -batch $ServerHost $RemoteWrapper
         } else {
-            & $Plink @HostKeyOptions -batch $ServerHost $Command
+            & $Plink @HostKeyOptions -batch $ServerHost $RemoteWrapper
         }
     } else {
-        $EncodedCommand = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Command))
-        ssh $ServerHost "echo $EncodedCommand | base64 -d | bash"
+        ssh $ServerHost $RemoteWrapper
     }
     if ($LASTEXITCODE -ne 0) { throw "Command execution failed: $Command" }
 }
@@ -387,7 +389,7 @@ try {
         Remove-Item $backendStage, $backendArchive -Recurse -Force -ErrorAction SilentlyContinue
 
         Write-Host "  -> Syncing unified upstream endpoints to /etc/super-agent/vocab.env" -ForegroundColor DarkCyan
-        $alignCmd = 'sudo sed -i -E "s|^(FETCH_ENDPOINT_BASE)=.*|\1=http://192.210.136.140:20128/v1|; s|^(TTS_API_URL)=.*|\1=http://192.210.136.140:20128/v1/audio/speech|; s|^(TTS_API_FALLBACK_URL)=.*|\1=http://192.210.136.140:20128/v1/audio/speech|; s|^(IMAGE_GEN_FALLBACK_URL)=.*|\1=https://fet.234124123.xyz/v1|; s|^(LLM_URL)=.*|\1=https://fet.234124123.xyz/v1/chat/completions|" /etc/super-agent/vocab.env'
+        $alignCmd = "sudo sed -i -E 's|^(FETCH_ENDPOINT_BASE)=.*|\1=http://192.210.136.140:20128/v1|; s|^(TTS_API_URL)=.*|\1=http://192.210.136.140:20128/v1/audio/speech|; s|^(TTS_API_FALLBACK_URL)=.*|\1=http://192.210.136.140:20128/v1/audio/speech|; s|^(IMAGE_GEN_FALLBACK_URL)=.*|\1=https://fet.234124123.xyz/v1|; s|^(LLM_URL)=.*|\1=https://fet.234124123.xyz/v1/chat/completions|' /etc/super-agent/vocab.env"
         Invoke-RemoteCommand $alignCmd
         Write-Host "  -> Syncing TTS & WebFetch config from local .env to /etc/super-agent/vocab.env (no secrets in command args)" -ForegroundColor DarkCyan
         $syncTtsPy = @'
