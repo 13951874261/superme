@@ -3,6 +3,8 @@ const assert = require('node:assert/strict');
 const {
   buildDifyCreateByFilePayload,
   uploadFileToDifyDataset,
+  resolveMaterialExtractWorkflowKey,
+  runDifyWorkflowCollectOutputs,
 } = require('../services/difyDatasetUpload');
 
 test('text_model 知识库自动发送 text_model 与 custom 规则（无 parent_mode/subchunk_segmentation）', async () => {
@@ -93,4 +95,96 @@ test('元数据读取失败且首次报 doc_form mismatch (400) 时自动切换�
   assert.equal(res.docForm, 'hierarchical_model');
   assert.equal(res.documentId, 'doc-3');
   assert.equal(res.batchId, 'batch-3');
+});
+
+test('resolveMaterialExtractWorkflowKey 优先级与禁用 DIFY_VIDEO_WORKFLOW_KEY', () => {
+  assert.equal(
+    resolveMaterialExtractWorkflowKey({
+      DIFY_VIDEO_WORKFLOW_KEY: 'app-video-wrong',
+      DIFY_ENGLISH_MASTERY_KEY: 'app-mastery-ok',
+    }),
+    'app-mastery-ok'
+  );
+  assert.equal(
+    resolveMaterialExtractWorkflowKey({
+      DIFY_VIDEO_WORKFLOW_KEY: 'app-video-wrong',
+      DIFY_ENGLISH_MASTERY_KEY: 'app-mastery-ok',
+      DIFY_MATERIAL_EXTRACT_WORKFLOW_KEY: 'app-dedicated-ok',
+    }),
+    'app-dedicated-ok'
+  );
+  assert.equal(
+    resolveMaterialExtractWorkflowKey({
+      DIFY_VIDEO_WORKFLOW_KEY: 'app-video-wrong',
+    }),
+    ''
+  );
+});
+
+test('runDifyWorkflowCollectOutputs 支持跨 chunk SSE workflow_finished、JSON 回退与异常透传', async () => {
+  // 1. 跨 chunk SSE 流
+  const sseChunks = [
+    'data: {"event":"text_chunk","data":{"text":"{\\"words\\":[' ,
+    '\\"newspaper\\"]}"}}\n\ndata: {"event":"workflow_finished","data":{"status":"succeeded","outputs":{"result":"{\\"words\\":[\\"newspaper\\"]}","study_material":"# Study"}}}\n\n',
+  ];
+  const encoder = new TextEncoder();
+  let capturedBody;
+  const out = await runDifyWorkflowCollectOutputs({
+    baseUrl: 'https://dify.example/v1',
+    workflowKey: 'app-test',
+    inputs: { topic: 'Newspaper', material_text: 'Sample text' },
+    user: 'u1',
+    fetchImpl: async (_url, init) => {
+      capturedBody = JSON.parse(init.body);
+      const stream = new ReadableStream({
+        start(controller) {
+          for (const c of sseChunks) controller.enqueue(encoder.encode(c));
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+      });
+    },
+  });
+  assert.equal(capturedBody.response_mode, 'streaming');
+  assert.deepEqual(out, { result: '{"words":["newspaper"]}', study_material: '# Study' });
+
+  // 2. workflow_finished failed 抛错
+  await assert.rejects(
+    () => runDifyWorkflowCollectOutputs({
+      baseUrl: 'https://dify.example/v1',
+      workflowKey: 'app-test',
+      inputs: { topic: 'Bad' },
+      fetchImpl: async () => new Response(
+        'data: {"event":"workflow_finished","data":{"status":"failed","error":"boom"}}\n\n',
+        { status: 200, headers: { 'content-type': 'text/event-stream' } }
+      ),
+    }),
+    /boom/
+  );
+
+  // 3. 普通 JSON 响应兼容
+  const jsonOut = await runDifyWorkflowCollectOutputs({
+    baseUrl: 'https://dify.example/v1',
+    workflowKey: 'app-test',
+    inputs: { topic: 'Json' },
+    fetchImpl: async () => new Response(
+      JSON.stringify({ data: { status: 'succeeded', outputs: { result: 'ok' } } }),
+      { status: 200, headers: { 'content-type': 'application/json' } }
+    ),
+  });
+  assert.deepEqual(jsonOut, { result: 'ok' });
+
+  // 4. HTTP 400 错误透传
+  await assert.rejects(
+    () => runDifyWorkflowCollectOutputs({
+      baseUrl: 'https://dify.example/v1',
+      workflowKey: 'app-test',
+      inputs: { topic: 'Err' },
+      fetchImpl: async () => new Response('invalid_param', { status: 400 }),
+    }),
+    /HTTP 400/
+  );
 });

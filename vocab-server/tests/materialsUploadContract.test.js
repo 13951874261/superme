@@ -31,14 +31,7 @@ const chunkSegment = routeSegment('/api/materials/upload-chunk');
 assert.match(chunkSegment, /EXDEV/, 'upload-chunk 必须处理 EXDEV 跨分区错误');
 assert.match(chunkSegment, /copyFileSync/, 'upload-chunk 必须在 rename 失败时回退 copyFileSync');
 
-// 材料提纯工作流 Key：允许环境变量，但缺省必须有与 videoTranscriber 一致的兜底，避免 Bearer 空 token 401
-assert.match(
-  source,
-  /const WORKFLOW_KEY = process\.env\.DIFY_VIDEO_WORKFLOW_KEY \|\| 'app-cArGQg7bAnePU0ts63FoHrAG';/,
-  '材料提纯必须对 DIFY_VIDEO_WORKFLOW_KEY 提供兜底 Key'
-);
-
-// english_mastery_logic 输入字段为 material_text；只传 article_text/content 会导致 Dify 正文为空、result=[]
+// 材料提纯必须使用 english_mastery_logic 对应的密钥解析器，严禁误用 DIFY_VIDEO_WORKFLOW_KEY 或失效硬编码 Key
 const materialProcessStart = source.indexOf("app.post('/api/material/process-and-extract'");
 assert.ok(materialProcessStart >= 0, '材料提纯路由必须存在');
 const materialProcessEnd = source.indexOf('\napp.', materialProcessStart + 1);
@@ -48,8 +41,30 @@ const materialProcessSegment = source.slice(
 );
 assert.match(
   materialProcessSegment,
-  /material_text:\s*articleText\s*\|\|\s*''/,
-  '材料提纯 workflows/run 必须传入 material_text'
+  /resolveMaterialExtractWorkflowKey\(process\.env\)/,
+  '材料提纯必须通过 resolveMaterialExtractWorkflowKey 解析工作流密钥'
+);
+assert.doesNotMatch(
+  materialProcessSegment,
+  /DIFY_VIDEO_WORKFLOW_KEY/,
+  '材料提纯禁止误用 DIFY_VIDEO_WORKFLOW_KEY（音视频转字幕工作流）'
+);
+assert.doesNotMatch(
+  materialProcessSegment,
+  /app-cArGQg7bAnePU0ts63FoHrAG/,
+  '材料提纯禁止硬编码已失效兜底 Key'
+);
+
+// english_mastery_logic 输入字段为 material_text（max_length=150000）
+assert.match(
+  materialProcessSegment,
+  /material_text:\s*String\(articleText\s*\|\|\s*''\)\.slice\(0,\s*140000\)/,
+  '材料提纯 workflows/run 必须传入 material_text 并做长度保护'
+);
+assert.match(
+  materialProcessSegment,
+  /runDifyWorkflowCollectOutputs\(/,
+  '材料提纯必须通过 runDifyWorkflowCollectOutputs 流式调用 Dify 工作流'
 );
 
 console.log('materialsUploadContract tests passed');

@@ -267,8 +267,13 @@ async function startTranscribeTask(taskId, {
     // 自动触发 Dify 知识库导入与提纯分析入库
     taskQueue.updateTask(taskId, { progress: 96, logs: ['转写成功！正在自动执行 Dify 知识库导入与提纯分析…'] });
 
+    const {
+      uploadFileToDifyDataset,
+      resolveMaterialExtractWorkflowKey,
+      runDifyWorkflowCollectOutputs,
+    } = require('./difyDatasetUpload');
     const DATASET_KEY = process.env.DIFY_VIDEO_DATASET_KEY || process.env.DIFY_KB_API_KEY || '';
-    const WORKFLOW_KEY = process.env.DIFY_VIDEO_WORKFLOW_KEY || '';
+    const WORKFLOW_KEY = resolveMaterialExtractWorkflowKey(process.env);
     const BASE_URL = (process.env.DIFY_API_BASE_URL || process.env.VITE_DIFY_API_BASE_URL || 'https://dify.234124123.xyz/v1').replace(/\/$/, '');
     const datasetId = process.env.DIFY_VIDEO_DATASET_ID || process.env.DIFY_KB_DATASET_ID || '';
 
@@ -276,7 +281,7 @@ async function startTranscribeTask(taskId, {
       taskQueue.updateTask(taskId, {
         status: 'completed',
         progress: 100,
-        logs: ['转写完成；未配置 DIFY_VIDEO_DATASET_KEY / DIFY_VIDEO_WORKFLOW_KEY / DIFY_VIDEO_DATASET_ID，已跳过知识库自动导入。'],
+        logs: ['转写完成；未配置 DIFY_VIDEO_DATASET_KEY / DIFY_ENGLISH_MASTERY_KEY / DIFY_VIDEO_DATASET_ID，已跳过知识库自动导入。'],
         result: virtualMaterial,
       });
       return virtualMaterial;
@@ -303,7 +308,6 @@ async function startTranscribeTask(taskId, {
 
     // 3. 上传新文档并进行向量化（自动匹配知识库 doc_form）
     taskQueue.updateTask(taskId, { logs: ['正在上传转写文件至 Dify 知识库…'] });
-    const { uploadFileToDifyDataset } = require('./difyDatasetUpload');
     const { documentId, batchId } = await uploadFileToDifyDataset({
       baseUrl: BASE_URL,
       datasetId,
@@ -347,30 +351,20 @@ async function startTranscribeTask(taskId, {
       throw new Error('Dify 向量化超时 (>120s)');
     }
 
-    // 5. 触发 Dify 提纯工作流
+    // 5. 触发 Dify 提纯工作流（english_mastery_logic，流式接收）
     taskQueue.updateTask(taskId, { progress: 98, logs: ['知识库向量化就绪！开始运行 Dify 提纯分析工作流…'] });
-    const wfResponse = await fetch(`${BASE_URL}/workflows/run`, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${WORKFLOW_KEY}`,
-        'Content-Type': 'application/json'
+    const wfOutputs = await runDifyWorkflowCollectOutputs({
+      baseUrl: BASE_URL,
+      workflowKey: WORKFLOW_KEY,
+      inputs: {
+        topic: String(subtitle || 'General Business').slice(0, 256),
+        material_text: String(transcript || '').slice(0, 140000),
+        history_exclude: '',
+        user_flaws: '',
       },
-      body: JSON.stringify({
-        inputs: {
-          topic: subtitle || 'General Business',
-          material_text: transcript || '',
-          article_text: transcript || '',
-          content: transcript || '',
-        },
-        response_mode: 'blocking',
-        user: 'system'
-      })
+      user: 'system',
+      errorPrefix: '提纯工作流执行失败',
     });
-    
-    const wfData = await wfResponse.json();
-    if (!wfResponse.ok) throw new Error(`提纯工作流执行失败: ${JSON.stringify(wfData)}`);
-    
-    const wfOutputs = wfData?.data?.outputs || {};
     const rawExtracted = wfOutputs.extracted_words || wfOutputs.vocabulary || wfOutputs.terms || wfOutputs.new_words || wfOutputs.result || wfOutputs.text || '';
     let classified = classifyExtractedItems(rawExtracted);
 

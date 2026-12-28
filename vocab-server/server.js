@@ -7195,8 +7195,13 @@ app.post('/api/material/process-and-extract', async (req, res) => {
   // 异步执行材料上传与知识库写入流程
   setImmediate(async () => {
     // 创建 Dify 知识库文档，轮询索引状态，触发提纯工作流，写入生词本
+    const {
+      uploadFileToDifyDataset,
+      resolveMaterialExtractWorkflowKey,
+      runDifyWorkflowCollectOutputs,
+    } = require('./services/difyDatasetUpload');
     const DATASET_KEY = process.env.DIFY_KB_API_KEY || '';
-    const WORKFLOW_KEY = process.env.DIFY_VIDEO_WORKFLOW_KEY || 'app-cArGQg7bAnePU0ts63FoHrAG';
+    const WORKFLOW_KEY = resolveMaterialExtractWorkflowKey(process.env);
     const BASE_URL = process.env.VITE_DIFY_API_BASE_URL || 'https://dify.234124123.xyz/v1';
 
     try {
@@ -7271,7 +7276,6 @@ app.post('/api/material/process-and-extract', async (req, res) => {
         progress: 50,
         logs: ['[进度] 正在上传解析后的材料到 Dify 知识库…']
       });
-      const { uploadFileToDifyDataset } = require('./services/difyDatasetUpload');
       const { documentId, batchId, docForm } = await uploadFileToDifyDataset({
         baseUrl: BASE_URL,
         datasetId,
@@ -7389,34 +7393,23 @@ app.post('/api/material/process-and-extract', async (req, res) => {
         progress: 75,
         logs: ['[进度] 正在运行 Dify 提纯工作流提取核心词句…']
       });
-      const wfResponse = await fetch(`${BASE_URL}/workflows/run`, {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${WORKFLOW_KEY}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          inputs: {
-            topic: topic || 'General Business',
-            // english_mastery_logic 声明字段为 material_text；缺此字段时 Dify 正文为空 → result=[]
-            material_text: articleText || '',
-            user_current_profile: resolveProfileForDify(userId, user_current_profile),
-            article_text: articleText || '',
-            content: articleText || '',
-          },
-          response_mode: 'blocking',
-          user: userId || 'system'
-        })
-      });
-
-      if (!wfResponse.ok) {
-        const errText = await wfResponse.text().catch(() => '');
-        throw new Error(`提纯工作流失败 (HTTP ${wfResponse.status}): ${errText.substring(0, 200)}`);
+      if (!WORKFLOW_KEY) {
+        throw new Error('缺少材料提纯工作流密钥 DIFY_ENGLISH_MASTERY_KEY');
       }
-      const wfData = await wfResponse.json();
-
-      // 从工作流 outputs 中提取词汇和句型结果
-      const outputs = wfData?.data?.outputs || {};
+      const outputs = await runDifyWorkflowCollectOutputs({
+        baseUrl: BASE_URL,
+        workflowKey: WORKFLOW_KEY,
+        inputs: {
+          topic: String(topic || 'General Business').slice(0, 256),
+          // english_mastery_logic 声明字段为 material_text（max_length=150000）
+          material_text: String(articleText || '').slice(0, 140000),
+          history_exclude: '',
+          user_flaws: '',
+          user_current_profile: resolveProfileForDify(userId, user_current_profile),
+        },
+        user: userId || 'system',
+        errorPrefix: '提纯工作流失败',
+      });
       const rawExtracted = outputs.extracted_words || outputs.vocabulary || outputs.terms || outputs.new_words || outputs.result || outputs.text || '';
 
       let extractedItems = [];
