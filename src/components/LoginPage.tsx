@@ -1,13 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { motion } from 'motion/react';
-import gsap from 'gsap';
-import { useGSAP } from '@gsap/react';
 import { ArrowRight, ShieldAlert } from 'lucide-react';
 import { playClick, playSuccess, playError } from '../utils/soundEffects';
 import { initializeAuthenticatedUserSession } from '../utils/profileHelper';
 import { login } from '../services/authAPI';
-
-gsap.registerPlugin(useGSAP);
 
 interface LoginPageProps {
   onUnlock: () => void;
@@ -42,6 +37,7 @@ export default function LoginPage({ onUnlock }: LoginPageProps) {
   const slowHintTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
+    inputRef.current?.focus();
     return () => {
       if (slowHintTimerRef.current !== null) {
         window.clearTimeout(slowHintTimerRef.current);
@@ -49,85 +45,6 @@ export default function LoginPage({ onUnlock }: LoginPageProps) {
       }
     };
   }, []);
-
-  useGSAP(
-    () => {
-      const mm = gsap.matchMedia();
-
-      mm.add(
-        {
-          motionOk: '(prefers-reduced-motion: no-preference)',
-          motionReduced: '(prefers-reduced-motion: reduce)',
-        },
-        (context) => {
-          const { motionOk } = context.conditions as { motionOk: boolean };
-
-          if (!motionOk) {
-            gsap.set('.login-reveal, .login-node, .login-link', { autoAlpha: 1, y: 0, scale: 1 });
-            return;
-          }
-
-          gsap.from('.login-reveal', {
-            autoAlpha: 0,
-            y: 16,
-            duration: 0.6,
-            ease: 'power3.out',
-            stagger: 0.08,
-          });
-
-          gsap.from('.login-node', {
-            autoAlpha: 0,
-            duration: 0.7,
-            ease: 'power2.out',
-            stagger: 0.06,
-            delay: 0.2,
-          });
-
-          gsap.from('.login-link', {
-            autoAlpha: 0,
-            duration: 0.8,
-            ease: 'power1.out',
-            stagger: 0.05,
-            delay: 0.5,
-          });
-
-          // 持续迭代：节点缓慢重组，链路呼吸
-          gsap.to('.login-satellite', {
-            x: () => gsap.utils.random(-6, 6),
-            y: () => gsap.utils.random(-6, 6),
-            duration: 3.2,
-            ease: 'sine.inOut',
-            repeat: -1,
-            yoyo: true,
-            repeatRefresh: true,
-            stagger: 0.25,
-          });
-
-          gsap.to('.login-core', {
-            scale: 1.12,
-            duration: 2.4,
-            ease: 'sine.inOut',
-            repeat: -1,
-            yoyo: true,
-            delay: 0.9,
-          });
-
-          gsap.to('.login-link', {
-            autoAlpha: 0.28,
-            duration: 2,
-            ease: 'sine.inOut',
-            repeat: -1,
-            yoyo: true,
-            stagger: 0.2,
-            delay: 1.4,
-          });
-        }
-      );
-
-      inputRef.current?.focus();
-    },
-    { scope: rootRef }
-  );
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -185,11 +102,9 @@ export default function LoginPage({ onUnlock }: LoginPageProps) {
   };
 
   return (
-    <motion.div
+    <div
       ref={rootRef}
-      exit={{ opacity: 0 }}
-      transition={{ duration: 0.3, ease: 'easeOut' }}
-      className="w-screen h-screen flex flex-col lg:flex-row overflow-y-auto lg:overflow-hidden bg-canvas"
+      className="login-page-shell w-screen h-screen flex flex-col lg:flex-row overflow-y-auto lg:overflow-hidden bg-canvas"
     >
       {/* 左：理念场 */}
       <section className="relative flex-1 min-h-[42vh] lg:min-h-0 bg-brand-dark text-white overflow-hidden flex flex-col justify-between px-8 py-10 lg:px-16 lg:py-14">
@@ -368,6 +283,6 @@ export default function LoginPage({ onUnlock }: LoginPageProps) {
 
         <p className="login-reveal text-[11px] text-ink-muted tracking-wide">仅限受邀账户</p>
       </section>
-    </motion.div>
+    </div>
   );
 }

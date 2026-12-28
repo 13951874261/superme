@@ -1,6 +1,7 @@
 import { getAppUserId } from '../utils/profileHelper';
+import { AUTH_REQUIRED_EVENT } from './authAPI';
 
-export const AUTH_REQUIRED_EVENT = 'auth-required';
+export { AUTH_REQUIRED_EVENT };
 
 function throwIfUnauthorized(response: Response): void {
   if (response.status !== 401) return;

@@ -5,11 +5,34 @@ export interface LoginResponse {
   errorCode?: string;
 }
 
+export const AUTH_REQUIRED_EVENT = 'auth-required';
+
+type SessionResult = { authenticated: true; userId: string } | null;
+
+declare global {
+  interface Window {
+    __INITIAL_SESSION_PROMISE__?: Promise<SessionResult> | null;
+  }
+}
+
 const LOGIN_TIMEOUT_MS = 8000;
 
-export async function getSession(): Promise<{ authenticated: true; userId: string } | null> {
-  const res = await fetch('/api/auth/session');
+export async function getSession(): Promise<SessionResult> {
+  const res = await fetch('/api/auth/session', { credentials: 'include' });
   return res.ok ? res.json() : null;
+}
+
+export async function consumeInitialSession(): Promise<SessionResult> {
+  if (typeof window !== 'undefined' && window.__INITIAL_SESSION_PROMISE__) {
+    const pending = window.__INITIAL_SESSION_PROMISE__;
+    window.__INITIAL_SESSION_PROMISE__ = null;
+    try {
+      return await pending;
+    } catch {
+      return null;
+    }
+  }
+  return getSession();
 }
 
 export async function logout(): Promise<void> {

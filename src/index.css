@@ -671,4 +671,68 @@ details[open] summary ~ * {
   }
 }
 
+/* LoginPage lightweight CSS animations (replaces gsap/motion on initial bundle) */
+@keyframes login-reveal-up {
+  from { opacity: 0; transform: translateY(16px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes login-node-in {
+  from { opacity: 0; }
+  to { opacity: 0.85; }
+}
+@keyframes login-core-pulse {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.12); }
+}
+@keyframes login-link-pulse {
+  0%, 100% { opacity: 0.6; }
+  50% { opacity: 0.25; }
+}
+@keyframes login-sat-drift-a {
+  0%, 100% { transform: translate(0, 0); }
+  50% { transform: translate(4px, -5px); }
+}
+@keyframes login-sat-drift-b {
+  0%, 100% { transform: translate(0, 0); }
+  50% { transform: translate(-5px, 4px); }
+}
+@keyframes login-sat-drift-c {
+  0%, 100% { transform: translate(0, 0); }
+  50% { transform: translate(3px, 5px); }
+}
+
+.login-reveal {
+  animation: login-reveal-up 0.55s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.login-node {
+  animation: login-node-in 0.65s ease-out 0.18s both;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+.login-core {
+  animation: login-node-in 0.55s ease-out 0.15s both, login-core-pulse 2.4s ease-in-out 0.8s infinite;
+}
+.login-link {
+  animation: login-link-pulse 2s ease-in-out 0.9s infinite;
+}
+.login-satellite:nth-of-type(3n + 1) {
+  animation: login-node-in 0.65s ease-out 0.2s both, login-sat-drift-a 3.4s ease-in-out 0.8s infinite;
+}
+.login-satellite:nth-of-type(3n + 2) {
+  animation: login-node-in 0.65s ease-out 0.26s both, login-sat-drift-b 3.8s ease-in-out 1.05s infinite;
+}
+.login-satellite:nth-of-type(3n) {
+  animation: login-node-in 0.65s ease-out 0.32s both, login-sat-drift-c 3.1s ease-in-out 1.25s infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .login-reveal,
+  .login-node,
+  .login-core,
+  .login-link,
+  .login-satellite {
+    animation: none !important;
+  }
+}
+
 

@@ -21,6 +21,11 @@
         z-index: 99999 !important;
       }
     </style>
+    <script>
+      window.__INITIAL_SESSION_PROMISE__ = fetch('/api/auth/session', { credentials: 'include' })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .catch(function () { return null; });
+    </script>
   </head>
   <body>
     <div id="root"></div>

@@ -1,4 +1,5 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { X, Plus, Trash2, Save, Edit2, Download, FileText, RefreshCw } from "lucide-react";
 import { useKnowledgeVault, type KnowledgeSyncFields, type KnowledgeTraceView } from "./useKnowledgeVault";
 import type { KnowledgeModule } from "../../types/knowledge";
@@ -267,6 +268,30 @@ export default function KnowledgeVaultDrawer({ isOpen, onClose }: KnowledgeVault
 
   const [activeTab, setActiveTab] = useState<"english" | "theory" | "writing" | "aesthetic" | "graph">("english");
   const [editingId, setEditingId] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    dialogRef.current?.focus({ preventScroll: true });
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      document.body.style.overflow = prevOverflow;
+      previousFocusRef.current?.focus?.();
+      previousFocusRef.current = null;
+    };
+  }, [isOpen, onClose]);
   const [error, setError] = useState<string | null>(null);
   const [mapNotice, setMapNotice] = useState<string | null>(null);
   const [exportBusy, setExportBusy] = useState(false);
@@ -488,7 +513,7 @@ export default function KnowledgeVaultDrawer({ isOpen, onClose }: KnowledgeVault
     }
   };
 
-  if (!isOpen) return null;
+  if (!isOpen || typeof document === "undefined") return null;
 
   const enqueueVaultExport = async (format: 'csv' | 'docx') => {
     if (exportBusy) return;
@@ -536,10 +561,17 @@ export default function KnowledgeVaultDrawer({ isOpen, onClose }: KnowledgeVault
     }
   };
 
-  return (
-    <div role="dialog" aria-modal="true" aria-label="资料管理中心" className="overlay-drawer fixed inset-0 flex justify-end">
+  return createPortal(
+    <div
+      ref={dialogRef}
+      tabIndex={-1}
+      role="dialog"
+      aria-modal="true"
+      aria-label="资料管理中心"
+      className="overlay-drawer fixed inset-0 flex justify-end outline-none"
+    >
       <div className="absolute inset-0 bg-black/45 backdrop-blur-[2px]" onClick={onClose} />
-      <div className="relative w-[40rem] max-w-full bg-[#1b1c1e] text-[#f3f4f6] h-full flex flex-col shadow-2xl border-l border-zinc-800">
+      <div className="relative w-[40rem] max-w-full bg-[#1b1c1e] text-[#f3f4f6] h-[100dvh] max-h-screen flex flex-col shadow-2xl border-l border-zinc-800">
 
         {/* Header */}
         <div className="px-6 py-4 border-b border-zinc-800 flex justify-between items-center bg-[#212225]">
@@ -587,7 +619,7 @@ export default function KnowledgeVaultDrawer({ isOpen, onClose }: KnowledgeVault
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-6 space-y-6">
+        <div className="flex-1 min-h-0 overflow-y-auto p-6 space-y-6">
           {activeTab === "graph" ? (
             <KnowledgeGraphPanel />
           ) : (
@@ -817,6 +849,7 @@ export default function KnowledgeVaultDrawer({ isOpen, onClose }: KnowledgeVault
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 }

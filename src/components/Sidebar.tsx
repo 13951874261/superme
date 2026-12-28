@@ -377,7 +377,7 @@ function SidebarComponent({
   };
 
   return (
-    <aside className={`bg-gradient-to-br ${bgEnabled ? 'from-white/70 to-zinc-50/30' : 'from-white to-zinc-50/50'} backdrop-blur-md text-zinc-900 flex flex-col transition-[width,transform,opacity,box-shadow] duration-300 ease-out absolute md:relative flex-shrink-0 z-[60] shadow-[0_8px_30px_rgba(0,0,0,0.04)] hover:shadow-[0_12px_40px_rgba(0,0,0,0.06)] border-r border-zinc-200/60 transform-gpu will-change-[width] max-w-[calc(100vw-2.5rem)] md:max-w-none ${isOpen ? 'w-[21rem] xl:w-[22rem] 2xl:w-[24rem] visible' : 'w-0 invisible pointer-events-none'}`}>
+    <aside className={`bg-gradient-to-br ${bgEnabled ? 'from-white/70 to-zinc-50/30' : 'from-white to-zinc-50/50'} backdrop-blur-md text-zinc-900 flex flex-col transition-[width,transform,opacity,box-shadow] duration-300 ease-out absolute inset-y-0 left-0 h-full md:relative md:inset-auto flex-shrink-0 z-[60] shadow-[0_8px_30px_rgba(0,0,0,0.04)] hover:shadow-[0_12px_40px_rgba(0,0,0,0.06)] border-r border-zinc-200/60 transform-gpu will-change-[width] max-w-[calc(100vw-2.5rem)] md:max-w-none ${isOpen ? 'w-[21rem] xl:w-[22rem] 2xl:w-[24rem] visible' : 'w-0 invisible pointer-events-none'}`}>
       <button 
         type="button"
         onClick={() => {
