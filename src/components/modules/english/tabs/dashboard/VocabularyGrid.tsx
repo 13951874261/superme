@@ -96,7 +96,6 @@ export function VocabularyGrid({
                     if (asyncMeanings[cleanKey]?.meaning) {
                       rawMeaning = asyncMeanings[cleanKey].meaning;
                     } else {
-                      fetchBilingualTranslation(word);
                       rawMeaning = '释义查询中…';
                     }
                   }
@@ -168,7 +167,6 @@ export function VocabularyGrid({
                     if (asyncMeanings[cleanKey]?.meaning) {
                       rawMeaning = asyncMeanings[cleanKey].meaning;
                     } else {
-                      fetchBilingualTranslation(phrase);
                       rawMeaning = '释义查询中…';
                     }
                   }
@@ -239,7 +237,6 @@ export function VocabularyGrid({
                     if (asyncMeanings[cleanKey]?.meaning) {
                       rawMeaning = asyncMeanings[cleanKey].meaning;
                     } else {
-                      fetchBilingualTranslation(phrase);
                       rawMeaning = '翻译查询中…';
                     }
                   }

@@ -705,13 +705,71 @@ function mergeCambridgeWithDify(cambridge, dify = {}, options = {}) {
   return merged;
 }
 
+const CAMBRIDGE_BREAKER_THRESHOLD = 3;
+const cambridgeCircuit = {
+  consecutiveFailures: 0,
+  openUntil: 0,
+  lastError: '',
+};
+
+function getCambridgeBreakerCooldownMs() {
+  const raw = process.env.CAMBRIDGE_BREAKER_COOLDOWN_MS;
+  if (raw !== undefined && raw !== '') {
+    const n = Number(raw);
+    if (Number.isFinite(n) && n >= 0) return n;
+  }
+  return 60 * 1000;
+}
+
+function isRetryableInfraError(error) {
+  const msg = String(error?.message || error || '');
+  return /\b5\d\d\b|Target crashed|timeout|timed out|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|fetch failed/i.test(msg);
+}
+
+function getCambridgeCircuitState() {
+  return {
+    ...cambridgeCircuit,
+    isOpen: Date.now() < cambridgeCircuit.openUntil,
+  };
+}
+
+function resetCambridgeCircuit() {
+  cambridgeCircuit.consecutiveFailures = 0;
+  cambridgeCircuit.openUntil = 0;
+  cambridgeCircuit.lastError = '';
+}
+
 async function fetchCambridgeEntry(word, options = {}) {
   if (!isSingleEnglishWord(word)) throw new Error('Cambridge lookup requires one English word');
+  const now = Date.now();
+  if (now < cambridgeCircuit.openUntil) {
+    const err = new Error('Cambridge circuit open (cooldown)');
+    err.code = 'CAMBRIDGE_CIRCUIT_OPEN';
+    throw err;
+  }
+
   const edition = resolveCambridgeEdition(options.edition);
   const base = cambridgeBaseUrl(edition);
   const sourceUrl = `${base}/${encodeURIComponent(String(word).toLowerCase())}`;
-  const result = await fetchUrlContent(sourceUrl);
-  return parseCambridgeMarkdown(result.markdown, { word, sourceUrl, edition });
+  const fetcher = typeof options.fetcher === 'function' ? options.fetcher : fetchUrlContent;
+  try {
+    const result = await fetcher(sourceUrl);
+    resetCambridgeCircuit();
+    return parseCambridgeMarkdown(result.markdown, { word, sourceUrl, edition });
+  } catch (error) {
+    if (isRetryableInfraError(error)) {
+      cambridgeCircuit.consecutiveFailures += 1;
+      cambridgeCircuit.lastError = String(error?.message || error || '');
+      const cooldownMs = getCambridgeBreakerCooldownMs();
+      if (cooldownMs > 0 && cambridgeCircuit.consecutiveFailures >= CAMBRIDGE_BREAKER_THRESHOLD) {
+        cambridgeCircuit.openUntil = Date.now() + cooldownMs;
+        console.warn(
+          `[Cambridge Breaker] opened for ${cooldownMs}ms after ${cambridgeCircuit.consecutiveFailures} failures: ${cambridgeCircuit.lastError.slice(0, 160)}`,
+        );
+      }
+    }
+    throw error;
+  }
 }
 
 module.exports = {
@@ -726,6 +784,8 @@ module.exports = {
   compactCambridgeForMerge,
   mergeCambridgeWithDify,
   fetchCambridgeEntry,
+  getCambridgeCircuitState,
+  resetCambridgeCircuit,
   resolveCambridgeEdition,
   cambridgeBaseUrl,
   CAMBRIDGE_BASE,

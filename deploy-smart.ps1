@@ -1,4 +1,4 @@
-# ============================================================
+﻿# ============================================================
 # Super-Agent Smart Deploy Script
 # Detects git changes and runs incremental deployments
 # ============================================================
@@ -78,6 +78,12 @@ if ($DeployInclude.Count -gt 0) {
         $file = $_
         @($DeployInclude | Where-Object { Test-DeployPattern $file $_ }).Count -gt 0
     })
+    $explicitIncludes = @($DeployInclude | ForEach-Object { ($_ -replace '\\', '/').Trim() } | Where-Object {
+        $_ -and ($_ -notmatch '[\*\?]') -and (Test-Path (Join-Path $ProjectRoot $_) -PathType Leaf)
+    })
+    if ($explicitIncludes.Count -gt 0) {
+        $changedFiles = @($changedFiles + $explicitIncludes | Select-Object -Unique)
+    }
 } elseif ($deployIgnorePatterns.Count -gt 0) {
     $changedFiles = @($changedFiles | Where-Object {
         $file = $_

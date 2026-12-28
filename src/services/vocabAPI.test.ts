@@ -341,3 +341,61 @@ test('updateWordPayload 携带 mode 与 expectedUpdatedAt，遇到 409 返回 co
     globalThis.fetch = originalFetch;
   }
 });
+
+test('queryDictionaryWithCache 双层结果缓存（L1 内存 + L2 sessionStorage）与清理', async () => {
+  const { queryDictionaryWithCache, peekDictionaryCache, clearDictionaryCache } = await import('./vocabAPI');
+  const ssStore: Record<string, string> = {};
+  const prevSS = (globalThis as any).sessionStorage;
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    value: {
+      getItem: (k: string) => ssStore[k] ?? null,
+      setItem: (k: string, v: string) => { ssStore[k] = v; },
+      removeItem: (k: string) => { delete ssStore[k]; },
+    },
+    configurable: true,
+  });
+
+  const originalFetch = globalThis.fetch;
+  let fetchCalls = 0;
+  let nextResponse: any = {
+    ok: true,
+    type: 'en_zh_bidirectional',
+    payload: { headword: 'resilience', translation_main: '韧性', phonetic: '/rɪˈzɪliəns/' },
+  };
+  globalThis.fetch = async () => {
+    fetchCalls += 1;
+    return new Response(JSON.stringify(nextResponse), { status: 200 });
+  };
+
+  try {
+    clearDictionaryCache();
+    // 1. 首次查询走网络并写入缓存
+    const r1 = await queryDictionaryWithCache({ word: 'resilience', dictType: 'en_zh_bidirectional' });
+    assert.equal(fetchCalls, 1);
+    assert.equal((r1.payload as any)?.translation_main, '韧性');
+
+    // 2. 二次查询直接命中 L1 内存缓存（0 次 fetch）
+    const r2 = await queryDictionaryWithCache({ word: 'Resilience', dictType: 'en_zh_bidirectional' });
+    assert.equal(fetchCalls, 1);
+    assert.equal((r2.payload as any)?.translation_main, '韧性');
+
+    // 3. backgroundEnriching / 失败响应不得被缓存
+    nextResponse = { ok: true, type: 'en_zh_bidirectional', backgroundEnriching: true, payload: { headword: 'pending', translation_main: '临时' } };
+    await queryDictionaryWithCache({ word: 'pending', dictType: 'en_zh_bidirectional' });
+    assert.equal(peekDictionaryCache({ word: 'pending', dictType: 'en_zh_bidirectional' }), null);
+
+    nextResponse = { ok: false, message: 'boom' };
+    await queryDictionaryWithCache({ word: 'failedword', dictType: 'en_zh_bidirectional' });
+    assert.equal(peekDictionaryCache({ word: 'failedword', dictType: 'en_zh_bidirectional' }), null);
+
+    // 4. clearDictionaryCache 后重新查走网络
+    clearDictionaryCache();
+    nextResponse = { ok: true, type: 'en_zh_bidirectional', payload: { headword: 'resilience', translation_main: '复原力' } };
+    const r3 = await queryDictionaryWithCache({ word: 'resilience', dictType: 'en_zh_bidirectional' });
+    assert.equal((r3.payload as any)?.translation_main, '复原力');
+  } finally {
+    clearDictionaryCache();
+    globalThis.fetch = originalFetch;
+    Object.defineProperty(globalThis, 'sessionStorage', { value: prevSS, configurable: true });
+  }
+});

@@ -17,7 +17,7 @@ import Confetti from '../../../Confetti';
 import { playSuccess, playError, playScan } from '../../../../utils/soundEffects';
 import { checkThemeMastery, setThemeFocus } from '../../../../services/trainingAPI';
 import { getAppUserId } from '../../../../utils/profileHelper';
-import { lookupVocabWords, getVocabItem, queryDictionaryWithCache, createConcurrencyLimiter } from '../../../../services/vocabAPI';
+import { lookupVocabWords, getVocabItem, queryDictionaryWithCache, peekDictionaryCache } from '../../../../services/vocabAPI';
 import { useVocabCollect } from '../../../../hooks/useVocabCollect';
 import { VOCAB_ZONE_LABEL, type VocabCategory } from '../../../../utils/vocabZoneLabels';
 import { notifyBackgroundHandoff } from '../../../../utils/backgroundHandoff';
@@ -54,7 +54,7 @@ export default function DashboardTab() {
     pronunciationNotes, setPronunciationNotes,
     grammarNotes, setGrammarNotes,
     impromptuPassed,
-    inlineNotice, noticeAnchor, setActiveTab, showNotice,
+    inlineNotice, noticeAnchor, activeTab, setActiveTab, showNotice,
     customThemes, setCustomThemes, refreshCustomThemes,
     masteredThemes,
     practicedThemes,
@@ -326,10 +326,17 @@ export default function DashboardTab() {
 
   // 缓存今日提纯词汇的音标和释义详情
   const [vocabDetailsMap, setVocabDetailsMap] = useState<Record<string, any>>({});
+  const [vocabDetailsReady, setVocabDetailsReady] = useState(false);
   const [asyncMeanings, setAsyncMeanings] = useState<Record<string, { meaning: string; phonetic?: string }>>({});
+  const asyncMeaningsRef = useRef(asyncMeanings);
+  useEffect(() => {
+    asyncMeaningsRef.current = asyncMeanings;
+  }, [asyncMeanings]);
 
-  /** 使用 ref 跟踪 pending 翻译请求（同步更新，避免 React 批处理导致的重复请求） */
+  /** 使用 ref 跟踪 pending 翻译请求与失败冷却表（同步更新，避免重复请求风暴） */
   const pendingTranslationsRef = useRef<Set<string>>(new Set());
+  const failedTranslationsRef = useRef<Map<string, number>>(new Map());
+  const FAILED_TRANSLATION_COOLDOWN_MS = 60 * 1000;
 
   // 过滤明显的占位词和无效文本
   const getDisplayMeaning = (text?: string) => {
@@ -361,13 +368,26 @@ export default function DashboardTab() {
     }
   }
 
-  // 限制最大并行字典查询数为 3，避免阻塞主接口请求
-  const translationLimiter = React.useMemo(() => new ConcurrencyLimiter(3), []);
+  // 限制最大并行字典查询数为 2（共享单一并发池，避免阻塞首屏主接口请求）
+  const translationLimiter = React.useMemo(() => new ConcurrencyLimiter(2), []);
 
-  // 自动调用英汉双向译制翻译接口补齐释义
-  const fetchBilingualTranslation = async (text: string) => {
+  // 按需调用英汉双向译制翻译接口补齐释义（优先命中本地缓存，失败 60s 冷却）
+  const fetchBilingualTranslation = useCallback(async (text: string) => {
     const keyStr = text.toLowerCase().trim();
-    if (!keyStr || pendingTranslationsRef.current.has(keyStr) || asyncMeanings[keyStr]) return;
+    if (!keyStr || pendingTranslationsRef.current.has(keyStr) || asyncMeaningsRef.current[keyStr]) return;
+    const failedAt = failedTranslationsRef.current.get(keyStr);
+    if (failedAt && Date.now() - failedAt < FAILED_TRANSLATION_COOLDOWN_MS) return;
+
+    const cached = peekDictionaryCache({ word: text, dictType: 'en_zh_bidirectional' });
+    if (cached?.ok && cached.payload) {
+      const payload = cached.payload as any;
+      const mainTrans = payload.translation_main || payload.meaning_zh || payload.meaning || '';
+      const phone = payload.phonetic || '';
+      if (mainTrans) {
+        setAsyncMeanings(prev => (prev[keyStr] ? prev : { ...prev, [keyStr]: { meaning: mainTrans, phonetic: phone } }));
+        return;
+      }
+    }
 
     pendingTranslationsRef.current.add(keyStr);
 
@@ -383,17 +403,22 @@ export default function DashboardTab() {
         const phone = payload.phonetic || '';
 
         if (mainTrans) {
+          failedTranslationsRef.current.delete(keyStr);
           // 仅缓存到界面展示，不落生词本：入库只能由用户逐条点击分区按钮触发
           setAsyncMeanings(prev => ({
             ...prev,
             [keyStr]: { meaning: mainTrans, phonetic: phone }
           }));
         }
+      } else {
+        failedTranslationsRef.current.set(keyStr, Date.now());
       }
+    } catch {
+      failedTranslationsRef.current.set(keyStr, Date.now());
     } finally {
       pendingTranslationsRef.current.delete(keyStr);
     }
-  };
+  }, [translationLimiter]);
 
   const loadVocabDetails = async () => {
     try {
@@ -465,40 +490,67 @@ export default function DashboardTab() {
       if ((err as { name?: string })?.name !== 'AbortError') {
         console.error('Failed to load vocab details:', err);
       }
+    } finally {
+      setVocabDetailsReady(true);
     }
   };
 
-  // 1. 批量翻译 useEffect（仅补齐界面释义缓存，不入库；入库只能逐条手动收录）
+  // 1. 延迟低优先级批量补译 useEffect（先同步回填本地缓存，首屏核心数据完成后再发剩余请求）
   useEffect(() => {
+    if (!vocabDetailsReady || activeTab !== 'dashboard') return undefined;
     let active = true;
-    const queryLimiter = createConcurrencyLimiter(3);
+    let idleId: number | undefined;
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
 
-    const translateExtractedItems = async () => {
-      // 收集待翻译的生词、短语、句型
-      const allTextItems = [
-        ...extractedWords.map(w => safeToStr(w)),
-        ...extractedPhrases.map(p => safeToStr(p)),
-        ...extractedSentences.map(s => safeToStr(s)),
-        ...materialWords.map(w => safeToStr(w)),
-        ...materialPhrases.map(p => safeToStr(p)),
-        ...materialSentences.map(s => safeToStr(s))
-      ].filter(Boolean);
+    const allTextItems = [
+      ...extractedWords.map(w => safeToStr(w)),
+      ...extractedPhrases.map(p => safeToStr(p)),
+      ...extractedSentences.map(s => safeToStr(s)),
+      ...materialWords.map(w => safeToStr(w)),
+      ...materialPhrases.map(p => safeToStr(p)),
+      ...materialSentences.map(s => safeToStr(s))
+    ].filter(Boolean);
 
-      const uniqueWords = [...new Set(allTextItems)];
+    const uniqueWords = [...new Set(allTextItems)];
 
-      // 过滤出未翻译的词汇
-      const toTranslate = uniqueWords.filter(word => {
+    // 第一步：同步批量回填 L1/L2 词典缓存命中的条目（零请求）
+    const cacheHits: Record<string, { meaning: string; phonetic?: string }> = {};
+    const toTranslate: string[] = [];
+    for (const word of uniqueWords) {
+      const key = word.toLowerCase().trim();
+      if (!key || vocabDetailsMap[key] || asyncMeaningsRef.current[key]) continue;
+      const cached = peekDictionaryCache({ word, dictType: 'en_zh_bidirectional' });
+      if (cached?.ok && cached.payload) {
+        const payload = cached.payload as any;
+        const mainTrans = payload.translation_main || payload.meaning_zh || payload.meaning || '';
+        const phone = payload.phonetic || '';
+        if (mainTrans) {
+          cacheHits[key] = { meaning: mainTrans, phonetic: phone };
+          continue;
+        }
+      }
+      const failedAt = failedTranslationsRef.current.get(key);
+      if (failedAt && Date.now() - failedAt < FAILED_TRANSLATION_COOLDOWN_MS) continue;
+      if (!pendingTranslationsRef.current.has(key)) {
+        toTranslate.push(word);
+      }
+    }
+
+    if (Object.keys(cacheHits).length > 0) {
+      setAsyncMeanings(prev => ({ ...cacheHits, ...prev }));
+    }
+
+    if (toTranslate.length === 0) return undefined;
+
+    // 第二步：延后至浏览器空闲时再低优先级逐个补译，复用单一 concurrency=2 限制器
+    const kickOff = () => {
+      if (!active) return;
+      for (const word of toTranslate) {
         const key = word.toLowerCase().trim();
-        return !vocabDetailsMap[key] && !asyncMeanings[key] && !pendingTranslationsRef.current.has(key);
-      });
-
-      if (toTranslate.length === 0) return;
-
-      toTranslate.forEach((word) => {
-        const key = word.toLowerCase().trim();
+        if (pendingTranslationsRef.current.has(key) || asyncMeaningsRef.current[key]) continue;
         pendingTranslationsRef.current.add(key);
-
-        queryLimiter(async () => {
+        void translationLimiter.run(async () => {
+          if (!active) return;
           try {
             const res = await queryDictionaryWithCache({
               word,
@@ -510,33 +562,57 @@ export default function DashboardTab() {
               const mainTrans = payload.translation_main || payload.meaning_zh || payload.meaning || '';
               const phone = payload.phonetic || '';
               if (mainTrans) {
-                // 只更新界面释义缓存，不写入生词本
+                failedTranslationsRef.current.delete(key);
                 setAsyncMeanings(prev => ({
                   ...prev,
                   [key]: { meaning: mainTrans, phonetic: phone }
                 }));
               }
+            } else {
+              failedTranslationsRef.current.set(key, Date.now());
             }
           } catch (err) {
+            failedTranslationsRef.current.set(key, Date.now());
             console.warn(`Failed to translate "${word}":`, err);
           } finally {
             pendingTranslationsRef.current.delete(key);
           }
         });
-      });
+      }
     };
 
-    translateExtractedItems();
+    if (typeof requestIdleCallback === 'function') {
+      idleId = requestIdleCallback(kickOff, { timeout: 1800 });
+    } else {
+      timeoutId = setTimeout(kickOff, 800);
+    }
 
     return () => {
       active = false;
+      if (idleId !== undefined && typeof cancelIdleCallback === 'function') {
+        cancelIdleCallback(idleId);
+      }
+      if (timeoutId !== undefined) clearTimeout(timeoutId);
     };
-  }, [extractedWords, extractedPhrases, extractedSentences, materialWords, materialPhrases, materialSentences, vocabDetailsMap]);
+  }, [
+    vocabDetailsReady,
+    activeTab,
+    extractedWords,
+    extractedPhrases,
+    extractedSentences,
+    materialWords,
+    materialPhrases,
+    materialSentences,
+    vocabDetailsMap,
+    translationLimiter,
+  ]);
 
   // 2. 加载词汇详情与监听 vocab-updated 事件的 useEffect
   useEffect(() => {
     if (extractedWords.length > 0 || materialWords.length > 0) {
       loadVocabDetails();
+    } else {
+      setVocabDetailsReady(true);
     }
     const handleUpdate = () => {
       loadVocabDetails();

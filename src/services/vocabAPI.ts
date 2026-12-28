@@ -1109,22 +1109,149 @@ export async function addVocabWithTimeout<T>(
 }
 
 // ============================================================
-// 字典查询请求去重 & 并发限制（页面初始请求过载优化）
+// 字典查询请求去重、双层结果缓存 & 并发限制（页面初始请求过载优化）
 // ============================================================
 
-/** 请求缓存：相同参数只保留一个 Promise */
+const DICT_RESULT_CACHE_TTL_MS = 30 * 60 * 1000;
+const DICT_MEMORY_CACHE_MAX = 400;
+const DICT_SESSION_STORAGE_KEY = 'sa_dict_result_cache_v1';
+const DICT_SESSION_CACHE_MAX = 120;
+
+/** 进行中请求去重表：相同参数只保留一个 in-flight Promise */
 const requestCache = new Map<string, Promise<DictResult>>();
+/** L1 内存结果缓存 */
+const dictResultCache = new Map<string, { result: DictResult; expiresAt: number }>();
 
 /** 生成缓存键 */
 export function getCacheKey(params: DictQueryParams): string {
   return `${params.dictType}:${(params.word || '').toLowerCase().trim()}`;
 }
 
-/** 带缓存的单次查询（相同 word+dictType 只发一次请求） */
+function isCacheableDictResult(res: DictResult | null | undefined): boolean {
+  if (!res || res.ok !== true || !res.payload || res.backgroundEnriching) return false;
+  const p = res.payload as Record<string, any>;
+  const hasCore = Boolean(
+    (typeof p.translation_main === 'string' && p.translation_main.trim())
+    || (typeof p.meaning_zh === 'string' && p.meaning_zh.trim())
+    || (typeof p.meaning === 'string' && p.meaning.trim())
+    || (typeof p.definition === 'string' && p.definition.trim())
+    || (typeof p.definition_en === 'string' && p.definition_en.trim())
+    || (Array.isArray(p.definitions_en) && p.definitions_en.length > 0)
+  );
+  return hasCore;
+}
+
+function compactDictResultForSession(res: DictResult): DictResult {
+  const p = (res.payload || {}) as Record<string, any>;
+  const compactPayload: Record<string, any> = {
+    headword: p.headword,
+    translation_main: p.translation_main,
+    meaning_zh: p.meaning_zh,
+    meaning: p.meaning,
+    phonetic: p.phonetic,
+    pos: p.pos,
+    partOfSpeech: p.partOfSpeech,
+    definition: p.definition,
+    definition_en: p.definition_en,
+    definitions_en: Array.isArray(p.definitions_en) ? p.definitions_en.slice(0, 3) : undefined,
+    business_notes: p.business_notes,
+    business_note: p.business_note,
+  };
+  return {
+    ok: true,
+    type: res.type,
+    payload: compactPayload as DictPayload,
+  };
+}
+
+function readSessionDictCache(key: string): DictResult | null {
+  try {
+    if (typeof sessionStorage === 'undefined') return null;
+    const raw = sessionStorage.getItem(DICT_SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const map = JSON.parse(raw) as Record<string, { result: DictResult; expiresAt: number }>;
+    const entry = map?.[key];
+    if (!entry || typeof entry.expiresAt !== 'number' || entry.expiresAt <= Date.now()) return null;
+    if (!isCacheableDictResult(entry.result)) return null;
+    return entry.result;
+  } catch {
+    return null;
+  }
+}
+
+function writeSessionDictCache(key: string, result: DictResult): void {
+  try {
+    if (typeof sessionStorage === 'undefined') return;
+    const raw = sessionStorage.getItem(DICT_SESSION_STORAGE_KEY);
+    const now = Date.now();
+    const map: Record<string, { result: DictResult; expiresAt: number }> = raw ? JSON.parse(raw) : {};
+    map[key] = { result: compactDictResultForSession(result), expiresAt: now + DICT_RESULT_CACHE_TTL_MS };
+    const entries = Object.entries(map).filter(([, v]) => v && v.expiresAt > now);
+    const trimmed = entries.length > DICT_SESSION_CACHE_MAX
+      ? entries.sort((a, b) => b[1].expiresAt - a[1].expiresAt).slice(0, DICT_SESSION_CACHE_MAX)
+      : entries;
+    sessionStorage.setItem(DICT_SESSION_STORAGE_KEY, JSON.stringify(Object.fromEntries(trimmed)));
+  } catch {
+    // 隐私模式或存储满时静默降级为纯内存缓存
+  }
+}
+
+function writeMemoryDictCache(key: string, result: DictResult): void {
+  if (dictResultCache.has(key)) dictResultCache.delete(key);
+  dictResultCache.set(key, { result, expiresAt: Date.now() + DICT_RESULT_CACHE_TTL_MS });
+  while (dictResultCache.size > DICT_MEMORY_CACHE_MAX) {
+    const oldestKey = dictResultCache.keys().next().value;
+    if (!oldestKey) break;
+    dictResultCache.delete(oldestKey);
+  }
+}
+
+/** 同步读取 L1 内存 / L2 sessionStorage 词典缓存（零请求） */
+export function peekDictionaryCache(params: DictQueryParams): DictResult | null {
+  const key = getCacheKey(params);
+  const now = Date.now();
+  const mem = dictResultCache.get(key);
+  if (mem) {
+    if (mem.expiresAt > now) return mem.result;
+    dictResultCache.delete(key);
+  }
+  const sess = readSessionDictCache(key);
+  if (sess) {
+    writeMemoryDictCache(key, sess);
+    return sess;
+  }
+  return null;
+}
+
+/** 清空词典结果缓存与进行中请求表（供测试或手动刷新使用） */
+export function clearDictionaryCache(): void {
+  requestCache.clear();
+  dictResultCache.clear();
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem(DICT_SESSION_STORAGE_KEY);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+/** 带双层结果缓存 + in-flight 去重的单次查询（相同 word+dictType 命中缓存零请求） */
 export async function queryDictionaryWithCache(params: DictQueryParams): Promise<DictResult> {
+  const cached = peekDictionaryCache(params);
+  if (cached) return cached;
+
   const key = getCacheKey(params);
   if (requestCache.has(key)) return requestCache.get(key)!;
-  const promise = queryDictionary(params).finally(() => requestCache.delete(key));
+  const promise = queryDictionary(params)
+    .then((res) => {
+      if (isCacheableDictResult(res)) {
+        writeMemoryDictCache(key, res);
+        writeSessionDictCache(key, res);
+      }
+      return res;
+    })
+    .finally(() => requestCache.delete(key));
   requestCache.set(key, promise);
   return promise;
 }

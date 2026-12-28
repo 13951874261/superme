@@ -6354,7 +6354,9 @@ app.post('/api/dify/dict-query', async (req, res) => {
   const useEnZhDifySyncPath = dictType === 'en_zh_bidirectional' && !useCambridgeWordPath;
   const cambridgePromise = useCambridgeWordPath
     ? fetchCambridgeEntry(cleanWord, { edition: cambridgeEdition }).catch((error) => {
-        console.warn(`[Dict Query] Cambridge 抓取失败，回退 Dify (${cleanWord}):`, error.message);
+        if (error?.code !== 'CAMBRIDGE_CIRCUIT_OPEN') {
+          console.warn(`[Dict Query] Cambridge 抓取失败，回退 Dify (${cleanWord}):`, error.message);
+        }
         return null;
       })
     : null;
