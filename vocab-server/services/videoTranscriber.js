@@ -301,48 +301,18 @@ async function startTranscribeTask(taskId, {
       }
     }
 
-    // 3. 上传新文档并进行向量化
+    // 3. 上传新文档并进行向量化（自动匹配知识库 doc_form）
     taskQueue.updateTask(taskId, { logs: ['正在上传转写文件至 Dify 知识库…'] });
-    const docBlob = new Blob([Buffer.from(virtualMaterial.content, 'utf-8')], { type: 'text/markdown' });
-    const uploadDocFormData = new FormData();
-    uploadDocFormData.append('file', docBlob, virtualMaterial.name);
-    uploadDocFormData.append('data', JSON.stringify({ 
-      indexing_technique: 'high_quality', 
-      doc_form: 'hierarchical_model',
-      process_rule: { 
-        mode: 'hierarchical',
-        rules: {
-          pre_processing_rules: [
-            { id: 'remove_extra_spaces', enabled: true },
-            { id: 'remove_urls_emails', enabled: false }
-          ],
-          parent_mode: 'paragraph',
-          segmentation: {
-            separator: '\\n',
-            max_tokens: 1000
-          },
-          subchunk_segmentation: {
-            separator: '\\n',
-            max_tokens: 200
-          }
-        }
-      } 
-    }));
-
-    const uploadDocResponse = await fetch(`${BASE_URL}/datasets/${datasetId}/document/create_by_file`, {
-      method: 'POST',
-      headers: { 'Authorization': `Bearer ${DATASET_KEY}` },
-      body: uploadDocFormData
+    const { uploadFileToDifyDataset } = require('./difyDatasetUpload');
+    const { documentId, batchId } = await uploadFileToDifyDataset({
+      baseUrl: BASE_URL,
+      datasetId,
+      datasetKey: DATASET_KEY,
+      buffer: Buffer.from(virtualMaterial.content, 'utf-8'),
+      fileName: virtualMaterial.name,
+      mimeType: 'text/markdown',
+      errorPrefix: 'Dify 知识库文件入库遭拒',
     });
-    
-    if (!uploadDocResponse.ok) {
-      const errText = await uploadDocResponse.text();
-      throw new Error(`Dify 知识库文件入库遭拒: ${errText}`);
-    }
-
-    const uploadDocData = await uploadDocResponse.json();
-    const documentId = uploadDocData.document?.id;
-    const batchId = uploadDocData.batch; 
 
     if (!documentId || !batchId) {
       throw new Error('上传成功，但未从 Dify 拿到 batch ID');

@@ -5271,46 +5271,16 @@ app.post('/api/theme/custom-add', async (req, res) => {
     const base64Content = base64Data.replace(/^data:.*?;base64,/, '');
     const buffer = Buffer.from(base64Content, 'base64');
 
-    const blob = new Blob([buffer], { type: 'application/octet-stream' });
-    const formData = new FormData();
-    formData.append('file', blob, file.fileName || 'custom_material.pdf');
-    formData.append('data', JSON.stringify({
-      indexing_technique: 'high_quality',
-      doc_form: 'hierarchical_model',
-      process_rule: {
-        mode: 'hierarchical',
-        rules: {
-          pre_processing_rules: [
-            { id: 'remove_extra_spaces', enabled: true },
-            { id: 'remove_urls_emails', enabled: false }
-          ],
-          parent_mode: 'paragraph',
-          segmentation: {
-            separator: '\\n',
-            max_tokens: 1000
-          },
-          subchunk_segmentation: {
-            separator: '\\n',
-            max_tokens: 200
-          }
-        }
-      }
-    }));
-
-    const uploadResponse = await fetch(`${BASE_URL}/datasets/${datasetId}/document/create_by_file`, {
-      method: 'POST',
-      headers: { 'Authorization': `Bearer ${DATASET_KEY}` },
-      body: formData
+    const { uploadFileToDifyDataset } = require('./services/difyDatasetUpload');
+    const { documentId, batchId } = await uploadFileToDifyDataset({
+      baseUrl: BASE_URL,
+      datasetId,
+      datasetKey: DATASET_KEY,
+      buffer,
+      fileName: file.fileName || 'custom_material.pdf',
+      mimeType: 'application/octet-stream',
+      errorPrefix: 'Dify 文件入库失败',
     });
-
-    if (!uploadResponse.ok) {
-      const errText = await uploadResponse.text();
-      throw new Error(`Dify 文件入库失败: ${errText}`);
-    }
-
-    const uploadData = await uploadResponse.json();
-    const documentId = uploadData.document?.id;
-    const batchId = uploadData.batch;
 
     if (!documentId || !batchId) {
       throw new Error('文件已发送，但未从 Dify 拿到 batch ID 导致无法跟踪');
@@ -7297,53 +7267,20 @@ app.post('/api/material/process-and-extract', async (req, res) => {
         throw new Error(`上传文件超过50MB限制（当前 ${Math.round(buffer.length / 1024 / 1024)}MB），请上传更小的文件！`);
       }
 
-      // Node 18+ 使用全局 Blob 构造 FormData（兼容浏览器和 Node 环境）
-      const blob = new Blob([buffer], { type: 'application/octet-stream' });
-      const formData = new FormData();
-      formData.append('file', blob, fileObj.fileName || 'upload_material.pdf');
-      // 使用 Hierarchical 模式保留文档结构（段+子段）
-      // 配置解析规则：预处理（去多余空格）、父段落模式、子段分割
-      formData.append('data', JSON.stringify({
-        indexing_technique: 'high_quality',
-        doc_form: 'hierarchical_model',
-        process_rule: {
-          mode: 'hierarchical',
-          rules: {
-            pre_processing_rules: [
-              { id: 'remove_extra_spaces', enabled: true },
-              { id: 'remove_urls_emails', enabled: false }
-            ],
-            parent_mode: 'paragraph',
-            segmentation: {
-              separator: '\\n',
-              max_tokens: 1000
-            },
-            subchunk_segmentation: {
-              separator: '\\n',
-              max_tokens: 200
-            }
-          }
-        }
-      }));
-
       taskQueue.updateTask(task.id, {
         progress: 50,
         logs: ['[进度] 正在上传解析后的材料到 Dify 知识库…']
       });
-      const uploadResponse = await fetch(`${BASE_URL}/datasets/${datasetId}/document/create_by_file`, {
-        method: 'POST',
-        headers: { 'Authorization': `Bearer ${DATASET_KEY}` },
-        body: formData
+      const { uploadFileToDifyDataset } = require('./services/difyDatasetUpload');
+      const { documentId, batchId, docForm } = await uploadFileToDifyDataset({
+        baseUrl: BASE_URL,
+        datasetId,
+        datasetKey: DATASET_KEY,
+        buffer,
+        fileName: fileObj.fileName || 'upload_material.pdf',
+        mimeType: 'application/octet-stream',
+        errorPrefix: 'Dify 文件上传失败',
       });
-
-      if (!uploadResponse.ok) {
-        const errText = await uploadResponse.text();
-        throw new Error(`Dify 文件上传失败: ${errText}`);
-      }
-
-      const uploadData = await uploadResponse.json();
-      const documentId = uploadData.document?.id;
-      const batchId = uploadData.batch;
 
       if (!documentId || !batchId) {
         throw new Error('未能从 Dify 响应中获取 document / batch ID');
@@ -7351,7 +7288,7 @@ app.post('/api/material/process-and-extract', async (req, res) => {
 
       taskQueue.updateTask(task.id, {
         progress: 55,
-        logs: [`[进度] 导入文档成功 (ID: ${documentId}, Batch: ${batchId})，正在开始索引…`]
+        logs: [`[进度] 导入文档成功 (ID: ${documentId}, Batch: ${batchId}, doc_form: ${docForm})，正在开始索引…`]
       });
 
       // ---------------------------------------------------------
