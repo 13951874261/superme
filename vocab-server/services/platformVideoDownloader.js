@@ -83,11 +83,11 @@ function extractYoutubeId(urlString) {
   return shorts ? shorts[1] : null;
 }
 
-function findDownloadedAudio(taskId) {
+function findDownloadedMedia(taskId, prefixBase = 'platform_audio_') {
   if (!fs.existsSync(TMP_VIDEO_DIR)) {
     return null;
   }
-  const prefix = `platform_audio_${taskId}`;
+  const prefix = `${prefixBase}${taskId}`;
   const candidates = fs.readdirSync(TMP_VIDEO_DIR)
     .filter((name) => name.startsWith(prefix))
     .map((name) => path.join(TMP_VIDEO_DIR, name))
@@ -97,9 +97,13 @@ function findDownloadedAudio(taskId) {
   return candidates[0] || null;
 }
 
+function findDownloadedAudio(taskId) {
+  return findDownloadedMedia(taskId, 'platform_audio_');
+}
+
 function cleanupPlatformArtifacts(taskId) {
   if (!fs.existsSync(TMP_VIDEO_DIR)) return;
-  const prefixes = [`platform_audio_${taskId}`, `platform_cookies_${taskId}`];
+  const prefixes = [`platform_audio_${taskId}`, `platform_video_${taskId}`, `platform_cookies_${taskId}`];
   for (const name of fs.readdirSync(TMP_VIDEO_DIR)) {
     if (prefixes.some((prefix) => name.startsWith(prefix))) {
       try {
@@ -295,26 +299,76 @@ function isNetworkBlocked(message) {
   return /network is unreachable|host unreachable|errno 101|errno 4|proxyerror|timed out|timeout|connection refused|und_err_connect/i.test(message);
 }
 
+function createPlatformError(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+function sanitizeLogDetail(text) {
+  return String(text || '')
+    .replace(/Bearer\s+[A-Za-z0-9._\-]+/gi, 'Bearer [REDACTED]')
+    .replace(/Cookie:\s*[^\r\n]+/gi, 'Cookie: [REDACTED]')
+    .slice(0, 400);
+}
+
 function mapPlatformDownloadError(rule, message) {
   if (isNetworkBlocked(message)) {
     if (rule.id === 'youtube') {
-      return `${rule.label} 在当前服务器网络环境下不可达，请配置 YTDLP_PROXY 后重试`;
+      return createPlatformError(
+        'NETWORK_TIMEOUT',
+        `${rule.label} 当前无法直连访问，请稍后重试，或直接上传本地音视频 / 字幕文件。`,
+      );
     }
-    return `${rule.label} 网络不可达，请稍后重试`;
+    return createPlatformError('NETWORK_TIMEOUT', `${rule.label} 网络暂时不可达，请稍后重试。`);
   }
   if (/412|precondition failed/i.test(message) && rule.id === 'bilibili') {
-    return `${rule.label} 触发风控校验，请稍后重试；若持续失败可配置 YTDLP_COOKIES_FILE`;
+    return createPlatformError(
+      'PLATFORM_BOT_BLOCKED',
+      `${rule.label} 暂时触发风控校验，请稍后重试，或直接上传本地音频 / 视频 / 字幕文件。`,
+    );
   }
   if (/private|login|sign in|members only|age|geo|region|blocked|403|not a bot/i.test(message)) {
     if (rule.id === 'youtube') {
-      return `${rule.label} 触发人机校验，需要已登录账号的 Netscape cookies。请把 cookies.txt 放到服务器并设置 YTDLP_COOKIES_FILE 后重试`;
+      return createPlatformError(
+        'PLATFORM_BOT_BLOCKED',
+        `${rule.label} 当前限制了云端自动抓取（触发人机验证）。你可以直接拖入本地音频/视频或字幕文件（.srt / .vtt / .txt），效果相同且更快。`,
+      );
     }
-    return `${rule.label} 视频无法下载，可能需要登录、无权限或受地区限制`;
+    return createPlatformError(
+      'PLATFORM_BOT_BLOCKED',
+      `${rule.label} 视频可能需要登录、无权限或受地区限制，建议下载后直接上传。`,
+    );
   }
-  return `${rule.label} 音频下载失败，请检查链接是否有效: ${message || '未知错误'}`;
+  return createPlatformError(
+    'DOWNLOAD_FAILED',
+    `${rule.label} 媒体获取失败，请检查链接是否有效或改用本地文件上传。`,
+  );
 }
 
-async function downloadWithYtDlp(url, taskId, rule, maxMb) {
+function buildYtDlpVideoOptions(taskId, maxFilesize, proxy) {
+  const outputTemplate = path.join(TMP_VIDEO_DIR, `platform_video_${taskId}.%(ext)s`);
+  const options = {
+    format: 'best[ext=mp4]/best',
+    output: outputTemplate,
+    noPlaylist: true,
+    maxFilesize,
+    noWarnings: true,
+    forceIpv4: true,
+    socketTimeout: 30,
+    retries: 3,
+  };
+  const jsRuntime = resolveYtDlpJsRuntime();
+  if (jsRuntime) options.jsRuntimes = jsRuntime;
+  if (proxy) options.proxy = proxy;
+  const cookiesFile = String(getYoutubeCookiesFile() || '').trim();
+  if (cookiesFile && fs.existsSync(cookiesFile)) {
+    options.cookies = cookiesFile;
+  }
+  return options;
+}
+
+async function downloadWithYtDlp(url, taskId, rule, maxMb, { mode = 'audio' } = {}) {
   const maxFilesize = `${Math.max(1, Number(maxMb) || 200)}M`;
   const envProxy = getYoutubeProxy();
   const proxies = [];
@@ -330,20 +384,26 @@ async function downloadWithYtDlp(url, taskId, rule, maxMb) {
   for (const proxy of [...new Set(proxies)]) {
     cleanupPlatformArtifacts(taskId);
     try {
-      await youtubedl(url, buildYtDlpOptions(url, taskId, rule, maxFilesize, proxy));
-      const downloadedPath = findDownloadedAudio(taskId);
+      const options = mode === 'video'
+        ? buildYtDlpVideoOptions(taskId, maxFilesize, proxy)
+        : buildYtDlpOptions(url, taskId, rule, maxFilesize, proxy);
+      await youtubedl(url, options);
+      const downloadedPath = mode === 'video'
+        ? findDownloadedMedia(taskId, 'platform_video_')
+        : findDownloadedAudio(taskId);
       if (!downloadedPath) {
         throw new Error('未生成输出文件');
       }
       return downloadedPath;
     } catch (err) {
       lastMessage = String(err?.stderr || err?.message || err || '').trim();
+      console.warn(`[PlatformVideoDownloader] ${rule.id} mode=${mode} failed:`, sanitizeLogDetail(lastMessage));
       if (!isNetworkBlocked(lastMessage)) {
-        throw new Error(mapPlatformDownloadError(rule, lastMessage));
+        throw mapPlatformDownloadError(rule, lastMessage);
       }
     }
   }
-  throw new Error(mapPlatformDownloadError(rule, lastMessage));
+  throw mapPlatformDownloadError(rule, lastMessage);
 }
 
 /**
@@ -369,33 +429,83 @@ async function downloadAudioFromPlatformUrl(urlString, taskId, { maxMb = 200 } =
     if (rule.id === 'bilibili') {
       downloadedPath = await downloadBilibiliAudio(url, taskId, maxMb);
     } else {
-      downloadedPath = await downloadWithYtDlp(url, taskId, rule, maxMb);
+      downloadedPath = await downloadWithYtDlp(url, taskId, rule, maxMb, { mode: 'audio' });
     }
   } catch (err) {
     cleanupPlatformArtifacts(taskId);
+    if (err?.code) throw err;
     const message = String(err?.message || err || '').trim();
     if (message.startsWith(rule.label) || message.startsWith('无法')) {
       throw err;
     }
-    throw new Error(mapPlatformDownloadError(rule, message));
+    throw mapPlatformDownloadError(rule, message);
   }
 
   const maxBytes = (Number(maxMb) || 200) * 1024 * 1024;
   const stats = fs.statSync(downloadedPath);
   if (stats.size > maxBytes) {
     cleanupPlatformArtifacts(taskId);
-    throw new Error(`音频文件过大，超出系统限制 (${maxMb}MB)`);
+    throw createPlatformError('FILE_TOO_LARGE', `音频文件过大，超出系统限制 (${maxMb}MB)`);
   }
 
   return downloadedPath;
+}
+
+/**
+ * 统一平台媒体下载入口：默认优先音频（2A），仅在 mode='video' 时尝试下载完整 MP4。
+ * @returns {Promise<{ filePath: string, kind: 'audio'|'video', mimeType: string }>}
+ */
+async function downloadMediaFromPlatformUrl(urlString, taskId, { maxMb = 200, mode = 'audio' } = {}) {
+  const url = String(urlString || '').trim();
+  const rule = matchPlatformRule(url);
+  if (!rule) {
+    throw createPlatformError('UNSUPPORTED_FORMAT', '无法识别该平台链接，目前仅支持 YouTube 与哔哩哔哩');
+  }
+
+  if (mode === 'video' && rule.id === 'youtube') {
+    if (!fs.existsSync(TMP_VIDEO_DIR)) {
+      fs.mkdirSync(TMP_VIDEO_DIR, { recursive: true });
+    }
+    cleanupPlatformArtifacts(taskId);
+    ensureYtDlpExecutable();
+    try {
+      const filePath = await downloadWithYtDlp(url, taskId, rule, maxMb, { mode: 'video' });
+      const stats = fs.statSync(filePath);
+      const maxBytes = (Number(maxMb) || 200) * 1024 * 1024;
+      if (stats.size > maxBytes) {
+        cleanupPlatformArtifacts(taskId);
+        throw createPlatformError('FILE_TOO_LARGE', `视频文件过大，超出系统限制 (${maxMb}MB)`);
+      }
+      const ext = path.extname(filePath).toLowerCase();
+      return {
+        filePath,
+        kind: 'video',
+        mimeType: ext === '.webm' ? 'video/webm' : 'video/mp4',
+      };
+    } catch (err) {
+      cleanupPlatformArtifacts(taskId);
+      throw err;
+    }
+  }
+
+  const audioPath = await downloadAudioFromPlatformUrl(url, taskId, { maxMb });
+  const ext = path.extname(audioPath).toLowerCase();
+  return {
+    filePath: audioPath,
+    kind: 'audio',
+    mimeType: ext === '.m4a' ? 'audio/mp4' : 'audio/mpeg',
+  };
 }
 
 module.exports = {
   isPlatformVideoUrl,
   getPlatformLabel,
   downloadAudioFromPlatformUrl,
+  downloadMediaFromPlatformUrl,
   cleanupPlatformArtifacts,
   matchPlatformRule,
   extractBvid,
   extractYoutubeId,
+  createPlatformError,
+  mapPlatformDownloadError,
 };

@@ -207,6 +207,36 @@ if (process.env.NODE_ENV !== 'test') {
 }
 initFreeOralTables(db);
 initHabitsTable(db);
+const {
+  initMediaAssetsTable,
+  createMediaAsset,
+  getMediaAsset,
+  listMediaAssets,
+  deleteMediaAsset,
+  cleanupExpiredMediaAssets,
+  isSafeAssetPath,
+  toPublicMediaAsset,
+  sanitizeAssetFileName,
+} = require('./services/mediaAssetService');
+initMediaAssetsTable(db);
+try {
+  const cleaned = cleanupExpiredMediaAssets(db);
+  if (cleaned.removedCount > 0) {
+    console.log(`[MediaAssets] Startup cleanup removed ${cleaned.removedCount} expired assets (${cleaned.freedBytes}B)`);
+  }
+} catch (err) {
+  console.warn('[MediaAssets] Startup cleanup skipped:', err?.message || err);
+}
+if (process.env.NODE_ENV !== 'test') {
+  const _mediaCleanTimer = setInterval(() => {
+    try {
+      cleanupExpiredMediaAssets(db);
+    } catch (err) {
+      console.warn('[MediaAssets] Periodic cleanup error:', err?.message || err);
+    }
+  }, 60 * 60 * 1000);
+  _mediaCleanTimer.unref?.();
+}
 
 // ????????vocabulary ???
 db.prepare(`
@@ -12595,6 +12625,331 @@ app.post('/api/materials/fetch-video', upload.single('video'), bindAuthenticated
   } catch (error) {
     console.error('[Fetch Video Error]:', error);
     res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// ==========================================
+// 独立媒体获取与 MediaAsset 解耦 API (1B / 2A / 3A)
+// ==========================================
+async function runTranscriptExtractionToTask({ taskId, userId, topic, fileName, text, userCurrentProfile }) {
+  const taskQueue = require('./services/taskQueue');
+  const {
+    resolveMaterialExtractWorkflowKey,
+    runDifyWorkflowCollectOutputs,
+  } = require('./services/difyDatasetUpload');
+  const BASE_URL = process.env.VITE_DIFY_API_BASE_URL || 'https://dify.234124123.xyz/v1';
+  const WORKFLOW_KEY = resolveMaterialExtractWorkflowKey(process.env);
+  if (!WORKFLOW_KEY) {
+    throw new Error('缺少材料提纯工作流密钥 DIFY_ENGLISH_MASTERY_KEY');
+  }
+
+  taskQueue.updateTask(taskId, {
+    status: 'running',
+    progress: 25,
+    logs: ['[进度] 已复用字幕正文，正在运行 Dify 提纯工作流…'],
+  });
+  const outputs = await runDifyWorkflowCollectOutputs({
+    baseUrl: BASE_URL,
+    workflowKey: WORKFLOW_KEY,
+    inputs: {
+      topic: String(topic || fileName || 'General Business').slice(0, 256),
+      material_text: String(text || '').slice(0, 140000),
+      history_exclude: '',
+      user_flaws: '',
+      user_current_profile: resolveProfileForDify(userId, userCurrentProfile),
+    },
+    user: userId || 'system',
+    errorPrefix: '提纯工作流失败',
+  });
+
+  const rawExtracted = outputs.extracted_words || outputs.vocabulary || outputs.terms || outputs.new_words || outputs.result || outputs.text || '';
+  const { heuristicExtractVocab } = require('./services/vocabExtractFallback');
+  let extractedItems = [];
+  if (Array.isArray(rawExtracted)) {
+    extractedItems = rawExtracted;
+  } else if (typeof rawExtracted === 'string') {
+    let cleanJson = rawExtracted.trim();
+    if (cleanJson.startsWith('```json')) cleanJson = cleanJson.substring(7);
+    else if (cleanJson.startsWith('```')) cleanJson = cleanJson.substring(3);
+    if (cleanJson.endsWith('```')) cleanJson = cleanJson.substring(0, cleanJson.length - 3);
+    cleanJson = cleanJson.trim();
+    try {
+      const parsed = JSON.parse(cleanJson);
+      if (Array.isArray(parsed.words)) extractedItems.push(...parsed.words);
+      if (Array.isArray(parsed.phrases)) extractedItems.push(...parsed.phrases);
+      if (Array.isArray(parsed.sentences)) {
+        extractedItems.push(...parsed.sentences.map((s) => (typeof s === 'string' ? { word: s, is_sentence: true } : { ...s, is_sentence: true })));
+      }
+      if (Array.isArray(parsed.vocabulary)) extractedItems.push(...parsed.vocabulary);
+      if (Array.isArray(parsed.terms)) extractedItems.push(...parsed.terms);
+      if (Array.isArray(parsed.new_words)) extractedItems.push(...parsed.new_words);
+      if (extractedItems.length === 0 && Array.isArray(parsed)) extractedItems = parsed;
+    } catch {
+      extractedItems = cleanJson.split(/[,，、\n]+/).map((s) => s.trim()).filter((s) => s.length > 0 && s.length < 500);
+    }
+  }
+
+  const words = [];
+  const phrases = [];
+  const sentences = [];
+  for (const item of extractedItems) {
+    const isObj = typeof item === 'object' && item !== null;
+    const str = String(isObj ? (item.word || item.phrase || item.sentence || item.text || '') : item).trim();
+    if (!str) continue;
+    const wc = str.replace(/[.!?,;:'"()[\]{}]/g, '').split(/\s+/).filter(Boolean).length;
+    if ((isObj && item.is_sentence) || (wc >= 5 && /[.!?]$/.test(str))) sentences.push(str);
+    else if ((isObj && item.is_phrase) || (wc >= 2 && !/[.!?]$/.test(str))) phrases.push(str);
+    else words.push(str);
+  }
+  if (words.length + phrases.length + sentences.length === 0) {
+    const fb = heuristicExtractVocab(text);
+    words.push(...(fb.words || []));
+    phrases.push(...(fb.phrases || []));
+    sentences.push(...(fb.sentences || []));
+  }
+
+  taskQueue.updateTask(taskId, {
+    progress: 85,
+    logs: [`[进度] 提纯完成：词汇 ${words.length} / 短语 ${phrases.length} / 句型 ${sentences.length}，正在生成思维导图…`],
+  });
+  let mindmapAndTheory = null;
+  try {
+    mindmapAndTheory = await generateMindmapAndTheoryNodesFallback(text, topic || fileName);
+  } catch (err) {
+    console.warn('[Media Transcript] Mindmap generation failed:', err.message);
+  }
+
+  let vaultImport = { createdCount: 0, skippedCount: 0 };
+  if (mindmapAndTheory && Array.isArray(mindmapAndTheory.theoryNodes) && mindmapAndTheory.theoryNodes.length && userId) {
+    try {
+      const { importTheoryNodeDrafts } = require('./services/knowledgeTheoryNodes');
+      vaultImport = importTheoryNodeDrafts(db, {
+        userId,
+        fileName: fileName || 'Transcript.md',
+        mimeType: 'text/plain; charset=utf-8',
+        theoryNodes: mindmapAndTheory.theoryNodes,
+        mindmap: mindmapAndTheory.mindmap || null,
+        topic: topic || fileName || 'Transcript',
+        taskId,
+      });
+    } catch (err) {
+      console.warn('[Media Transcript] Vault import failed:', err.message);
+    }
+  }
+
+  taskQueue.updateTask(taskId, {
+    status: 'completed',
+    progress: 100,
+    logs: ['字幕提纯与思维导图生成完成。'],
+    result: {
+      success: true,
+      topic: topic || fileName || 'Transcript',
+      name: fileName || 'Transcript.md',
+      total: 1,
+      words,
+      phrases,
+      sentences,
+      article: text,
+      originalText: text,
+      mindmap: mindmapAndTheory ? mindmapAndTheory.mindmap : undefined,
+      theoryNodes: mindmapAndTheory ? mindmapAndTheory.theoryNodes : undefined,
+      scenario: mindmapAndTheory ? mindmapAndTheory.scenario : undefined,
+      vaultDraftCount: vaultImport.createdCount,
+      vaultDraftSkipped: vaultImport.skippedCount,
+      results: [{ name: fileName || 'Transcript.md', words, phrases, sentences }],
+    },
+  });
+}
+
+app.post('/api/media/acquire', async (req, res) => {
+  try {
+    const userId = req.auth?.userId;
+    if (!userId) return res.status(401).json({ success: false, error: '未登录' });
+    const url = String(req.body?.url || '').trim();
+    const rawMode = String(req.body?.mode || 'auto').trim();
+    const mode = ['auto', 'caption_first', 'audio', 'video'].includes(rawMode) ? rawMode : 'auto';
+    const titleHint = String(req.body?.title || '').trim();
+    if (!url) {
+      return res.status(400).json({ success: false, error: '缺少必要参数: url' });
+    }
+    const { acquireMediaFromUrl } = require('./services/mediaAcquisitionService');
+    const taskQueue = require('./services/taskQueue');
+    const asset = createMediaAsset(db, {
+      userId,
+      sourceType: 'url_pending',
+      sourceUrl: url,
+      title: titleHint || url.slice(0, 120),
+      kind: mode === 'video' ? 'video' : (mode === 'caption_first' ? 'transcript' : 'audio'),
+      status: 'pending',
+    });
+    const task = taskQueue.createTask('media_acquire', `媒体获取: ${asset.title}`, { userId });
+    setImmediate(() => {
+      acquireMediaFromUrl({
+        db,
+        assetId: asset.id,
+        userId,
+        url,
+        mode,
+        taskId: task.id,
+        deps: { taskQueue },
+      }).catch(() => {});
+    });
+    res.json({ success: true, taskId: task.id, asset: toPublicMediaAsset(asset) });
+  } catch (error) {
+    res.status(error.statusCode || 500).json({ success: false, error: error.message });
+  }
+});
+
+app.post('/api/media/upload', upload.single('file'), bindAuthenticatedUser, async (req, res) => {
+  const file = req.file || req.files?.[0];
+  try {
+    const userId = req.auth?.userId;
+    if (!userId) {
+      if (file?.path) { try { fs.unlinkSync(file.path); } catch (_) {} }
+      return res.status(401).json({ success: false, error: '未登录' });
+    }
+    if (!file) {
+      return res.status(400).json({ success: false, error: '未接收到上传文件' });
+    }
+    const { importLocalMediaAsset, mapFriendlyMediaError } = require('./services/mediaAcquisitionService');
+    try {
+      const asset = await importLocalMediaAsset({
+        db,
+        userId,
+        tempFilePath: file.path,
+        originalName: file.originalname || 'upload.bin',
+        mimeType: file.mimetype || '',
+        sizeBytes: file.size,
+      });
+      res.json({ success: true, asset });
+    } catch (importErr) {
+      const friendly = mapFriendlyMediaError(importErr);
+      res.status(importErr.statusCode || 400).json({
+        success: false,
+        errorCode: friendly.errorCode,
+        error: friendly.userMessage,
+      });
+    }
+  } catch (error) {
+    if (file?.path) { try { fs.unlinkSync(file.path); } catch (_) {} }
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+app.post('/api/media/merge-chunks', async (req, res) => {
+  try {
+    const userId = req.auth?.userId;
+    if (!userId) return res.status(401).json({ success: false, error: '未登录' });
+    const { uploadId, fileName, totalChunks, mimeType = '' } = req.body || {};
+    if (!uploadId || !fileName || !totalChunks) {
+      return res.status(400).json({ success: false, error: '缺少必要参数: uploadId, fileName 或 totalChunks' });
+    }
+    if (!/^[a-zA-Z0-9_-]{1,80}$/.test(String(uploadId))) {
+      return res.status(400).json({ success: false, error: '非法参数: uploadId' });
+    }
+    const parsedTotal = Number(totalChunks);
+    if (!Number.isInteger(parsedTotal) || parsedTotal < 1 || parsedTotal > 10000) {
+      return res.status(400).json({ success: false, error: '非法参数: totalChunks' });
+    }
+    const sessionDir = path.resolve(chunkDir, String(uploadId));
+    if (!sessionDir.startsWith(path.resolve(chunkDir) + path.sep) || !fs.existsSync(sessionDir)) {
+      return res.status(400).json({ success: false, error: '未找到分片目录' });
+    }
+    const safeName = sanitizeAssetFileName(fileName, 'upload.bin');
+    const mergedTemp = path.join(uploadDir, `media_merge_${uploadId}_${safeName}`);
+    fs.writeFileSync(mergedTemp, '');
+    for (let i = 0; i < parsedTotal; i += 1) {
+      const part = path.join(sessionDir, String(i));
+      if (!fs.existsSync(part)) {
+        try { fs.unlinkSync(mergedTemp); } catch (_) {}
+        return res.status(400).json({ success: false, error: `合并失败: 缺少第 ${i} 块分片` });
+      }
+      fs.appendFileSync(mergedTemp, fs.readFileSync(part));
+    }
+    try { fs.rmSync(sessionDir, { recursive: true, force: true }); } catch (_) {}
+
+    const { importLocalMediaAsset, mapFriendlyMediaError } = require('./services/mediaAcquisitionService');
+    try {
+      const asset = await importLocalMediaAsset({
+        db,
+        userId,
+        tempFilePath: mergedTemp,
+        originalName: safeName,
+        mimeType,
+      });
+      res.json({ success: true, asset });
+    } catch (importErr) {
+      const friendly = mapFriendlyMediaError(importErr);
+      res.status(importErr.statusCode || 400).json({
+        success: false,
+        errorCode: friendly.errorCode,
+        error: friendly.userMessage,
+      });
+    }
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+app.get('/api/media/assets', (req, res) => {
+  const userId = req.auth?.userId;
+  if (!userId) return res.status(401).json({ success: false, error: '未登录' });
+  const rows = listMediaAssets(db, userId, { limit: req.query.limit });
+  res.json({ success: true, assets: rows.map(toPublicMediaAsset) });
+});
+
+app.get('/api/media/assets/:assetId', (req, res) => {
+  const userId = req.auth?.userId;
+  if (!userId) return res.status(401).json({ success: false, error: '未登录' });
+  const row = getMediaAsset(db, req.params.assetId, userId);
+  if (!row) return res.status(404).json({ success: false, error: '未找到对应的媒体资产' });
+  res.json({ success: true, asset: toPublicMediaAsset(row) });
+});
+
+app.get('/api/media/assets/:assetId/download', (req, res) => {
+  const userId = req.auth?.userId;
+  if (!userId) return res.status(401).json({ success: false, error: '未登录' });
+  const row = getMediaAsset(db, req.params.assetId, userId);
+  if (!row) return res.status(404).json({ success: false, error: '未找到对应的媒体资产' });
+  if (!row.file_path || !isSafeAssetPath(row.file_path, userId) || !fs.existsSync(row.file_path)) {
+    return res.status(404).json({ success: false, error: '该资产无本地文件或已过期' });
+  }
+  const downloadName = sanitizeAssetFileName(row.title || path.basename(row.file_path), 'media.bin');
+  res.download(row.file_path, downloadName);
+});
+
+app.delete('/api/media/assets/:assetId', (req, res) => {
+  const userId = req.auth?.userId;
+  if (!userId) return res.status(401).json({ success: false, error: '未登录' });
+  const removed = deleteMediaAsset(db, req.params.assetId, userId);
+  if (!removed) return res.status(404).json({ success: false, error: '未找到对应的媒体资产' });
+  res.json({ success: true });
+});
+
+app.post('/api/media/assets/:assetId/process', async (req, res) => {
+  try {
+    const userId = req.auth?.userId;
+    if (!userId) return res.status(401).json({ success: false, error: '未登录' });
+    const row = getMediaAsset(db, req.params.assetId, userId);
+    if (!row) return res.status(404).json({ success: false, error: '未找到对应的媒体资产' });
+    const { language = 'auto', subtitle = '', topic = '', user_current_profile = '' } = req.body || {};
+    const taskQueue = require('./services/taskQueue');
+    const { startTranscribeTask } = require('./services/videoTranscriber');
+    const { dispatchAssetToProcessing } = require('./services/mediaAcquisitionService');
+    const result = await dispatchAssetToProcessing({
+      asset: row,
+      userId,
+      language,
+      subtitle,
+      topic,
+      userCurrentProfile: user_current_profile,
+      taskQueue,
+      startTranscribeTaskImpl: startTranscribeTask,
+      processTranscriptImpl: runTranscriptExtractionToTask,
+    });
+    res.json({ success: true, ...result });
+  } catch (error) {
+    res.status(error.statusCode || 500).json({ success: false, error: error.message });
   }
 });
 

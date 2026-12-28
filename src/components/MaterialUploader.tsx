@@ -138,27 +138,32 @@ export default function MaterialUploader({
     runExtractionForFiles([file]);
   };
 
-  // 视频异步转写任务创建成功回调
-  const handleVideoTaskCreated = (taskId: string) => {
+  // 视频/媒体异步转写或字幕提纯任务创建成功回调
+  const handleVideoTaskCreated = (taskId: string, taskType: 'video' | 'material' = 'video') => {
+    const isMaterial = taskType === 'material';
     addTask({
       id: taskId,
-      type: 'video',
-      name: `转写任务: ${taskId.substring(0, 8)}...`,
+      type: taskType,
+      name: isMaterial ? `字幕提纯: ${taskId.substring(0, 8)}...` : `转写任务: ${taskId.substring(0, 8)}...`,
       status: 'pending',
       progress: 5,
       logs: [`[${new Date().toISOString()}] 任务已在后台建立，正在排队排期…`],
     });
 
     notifyBackgroundHandoff({
-      message: '视频转写已进入后台任务中心，可在顶栏查看进度',
+      message: isMaterial
+        ? '字幕提纯已进入后台任务中心，可在顶栏查看进度'
+        : '媒体转写已进入后台任务中心，可在顶栏查看进度',
       tone: 'info',
     });
 
-    setCurrentStep('已发起视频转写。完成后将自动提炼（不写入生词本），请到「上传材料」查看。');
+    setCurrentStep(isMaterial
+      ? '已发起字幕提纯，完成后请到「上传材料」查看候选词句与导图。'
+      : '已发起媒体转写。完成后将自动提炼（不写入生词本），请到「上传材料」查看。');
     setLogs([
-      `${nowLabel()} 后台转写任务已建立，可在任务中心查看进度`,
+      `${nowLabel()} 后台${isMaterial ? '提纯' : '转写'}任务已建立，可在任务中心查看进度`,
       `${nowLabel()} 将在服务器后台执行，无需在本页面等待。`,
-      `${nowLabel()} 视频处理完毕后，候选词会进入「上传材料」，请手动收录。`,
+      `${nowLabel()} 处理完毕后，候选词会进入「上传材料」，请手动收录。`,
     ]);
   };
 
@@ -397,12 +402,18 @@ export default function MaterialUploader({
                         {previewContent || '字幕转写内容正在装载...'}
                       </div>
                     </div>
-                  ) : videoMedia.type === 'file' && videoObjectURL ? (
-                    <video src={videoObjectURL} controls className="w-full max-h-[110px] rounded-lg bg-black border border-zinc-800" />
+                  ) : videoMedia.type === 'file' && videoObjectURL && videoMedia.file ? (
+                    videoMedia.file.type.startsWith('audio/') || /\.(mp3|m4a|wav|ogg|aac|flac)$/i.test(videoMedia.file.name) ? (
+                      <audio src={videoObjectURL} controls className="w-full" />
+                    ) : /\.(srt|vtt|txt)$/i.test(videoMedia.file.name) ? (
+                      <div className="text-[10px] text-emerald-300">字幕文件已选定，上传解析后可点击「直接提纯学习」。</div>
+                    ) : (
+                      <video src={videoObjectURL} controls className="w-full max-h-[110px] rounded-lg bg-black border border-zinc-800" />
+                    )
                   ) : (
                     <div className="flex-grow flex flex-col items-center justify-center border border-dashed border-zinc-800 rounded-lg p-3">
                       <Play className="w-6 h-6 text-zinc-700 mb-1 animate-pulse" />
-                      <span className="text-[9px] text-zinc-500">视频链接已就绪，请在左侧点击“提取字幕并导入”</span>
+                      <span className="text-[9px] text-zinc-500">链接已提交，请在左侧「已获取媒体」就绪后一键提纯或下载</span>
                     </div>
                   )}
                 </div>
