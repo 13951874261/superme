@@ -140,8 +140,8 @@ test('server.js enforces user_id scoping on vocab/game-theory/tts routes, subdir
   // 7 vocab :id routes scoped by user_id
   assert.match(serverSrc, /SELECT \* FROM vocabulary WHERE id = \? AND user_id = \?/);
   assert.match(serverSrc, /UPDATE vocabulary SET category = \? WHERE id = \? AND user_id = \?/);
-  assert.match(serverSrc, /UPDATE vocabulary SET payload = \? WHERE id = \? AND user_id = \?/);
-  assert.match(serverSrc, /UPDATE vocabulary SET word = \?, category = \?, payload = \? WHERE id = \? AND user_id = \?/);
+  assert.match(serverSrc, /UPDATE vocabulary SET payload = \?(?:,\s*payload_updated_at = \?)? WHERE id = \? AND user_id = \?/);
+  assert.match(serverSrc, /UPDATE vocabulary SET word = \?, category = \?, payload = \?(?:,\s*payload_updated_at = \?)? WHERE id = \? AND user_id = \?/);
   assert.match(serverSrc, /SELECT interval_days FROM vocabulary WHERE id = \? AND user_id = \?/);
   assert.match(serverSrc, /if \(!w\) return res\.status\(404\)\.json\(\{ error: 'Word not found' \}\);/);
   assert.match(serverSrc, /DELETE FROM vocabulary WHERE id = \? AND user_id = \?/);

@@ -399,3 +399,89 @@ test('queryDictionaryWithCache 双层结果缓存（L1 内存 + L2 sessionStorag
     Object.defineProperty(globalThis, 'sessionStorage', { value: prevSS, configurable: true });
   }
 });
+
+test('queryDictionaryWithEnrichmentPoll 完整结果命中 L1 缓存，不误用 L2 精简摘要且不缓存 inVocabulary', async () => {
+  const { queryDictionaryWithEnrichmentPoll, peekDictionaryCache, clearDictionaryCache } = await import('./vocabAPI');
+  const ssStore: Record<string, string> = {};
+  const prevSS = (globalThis as any).sessionStorage;
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    value: {
+      getItem: (k: string) => ssStore[k] ?? null,
+      setItem: (k: string, v: string) => { ssStore[k] = v; },
+      removeItem: (k: string) => { delete ssStore[k]; },
+    },
+    configurable: true,
+  });
+
+  const originalFetch = globalThis.fetch;
+  let fetchCalls = 0;
+  globalThis.fetch = async () => {
+    fetchCalls += 1;
+    if (fetchCalls === 1) {
+      return new Response(JSON.stringify({
+        ok: true,
+        type: 'en_zh_bidirectional',
+        backgroundEnriching: true,
+        inVocabulary: true,
+        payload: { headword: 'vocabulary', translation_main: '词汇量' },
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({
+      ok: true,
+      type: 'en_zh_bidirectional',
+      backgroundEnriching: false,
+      inVocabulary: true,
+      payload: {
+        headword: 'vocabulary',
+        translation_main: '词汇量；全部词汇',
+        phonetic: '/vəˈkæb.jə.lər.i/',
+        example_sentences: [{ en: 'Build your vocabulary daily.', zh: '每天积累词汇。' }],
+        synonyms: ['lexicon'],
+        etymology: 'from Latin vocabularium',
+      },
+    }), { status: 200 });
+  };
+
+  try {
+    clearDictionaryCache();
+    const first = await queryDictionaryWithEnrichmentPoll(
+      { word: 'vocabulary', dictType: 'en_zh_bidirectional' },
+      { maxAttempts: 2, intervalMs: 0 },
+    );
+    assert.equal(fetchCalls, 2);
+    assert.equal((first.payload as any)?.translation_main, '词汇量；全部词汇');
+
+    // 二次同词查询（大小写不敏感）直接命中 L1 完整缓存，0 次网络请求且不带过期 inVocabulary
+    const updates: any[] = [];
+    const second = await queryDictionaryWithEnrichmentPoll(
+      { word: 'Vocabulary', dictType: 'en_zh_bidirectional' },
+      { onUpdate: (r) => updates.push(r) },
+    );
+    assert.equal(fetchCalls, 2);
+    assert.equal(updates.length, 1);
+    assert.equal(second.inVocabulary, undefined);
+    assert.equal((second.payload as any)?.example_sentences?.length, 1);
+    assert.deepEqual((second.payload as any)?.synonyms, ['lexicon']);
+    assert.equal((second.payload as any)?.etymology, 'from Latin vocabularium');
+
+    // 模拟刷新页面清空 L1，仅保留 L2 sessionStorage 精简缓存：
+    // peekDictionaryCache 仍能读到 L2 摘要，但 queryDictionaryWithEnrichmentPoll 会重拉完整词条
+    const savedSession = ssStore['sa_dict_result_cache_v1'];
+    clearDictionaryCache();
+    ssStore['sa_dict_result_cache_v1'] = savedSession;
+    const summary = peekDictionaryCache({ word: 'vocabulary', dictType: 'en_zh_bidirectional' });
+    assert.equal((summary?.payload as any)?.translation_main, '词汇量；全部词汇');
+    assert.equal((summary?.payload as any)?.example_sentences, undefined);
+
+    const refetched = await queryDictionaryWithEnrichmentPoll(
+      { word: 'vocabulary', dictType: 'en_zh_bidirectional' },
+      { maxAttempts: 1, intervalMs: 0 },
+    );
+    assert.equal(fetchCalls, 3);
+    assert.equal((refetched.payload as any)?.example_sentences?.length, 1);
+  } finally {
+    clearDictionaryCache();
+    globalThis.fetch = originalFetch;
+    Object.defineProperty(globalThis, 'sessionStorage', { value: prevSS, configurable: true });
+  }
+});

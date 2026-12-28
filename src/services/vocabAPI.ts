@@ -865,12 +865,23 @@ export async function queryDictionaryWithEnrichmentPoll(
     maxAttempts?: number;
     intervalMs?: number;
     signal?: AbortSignal;
+    bypassCache?: boolean;
   }
 ): Promise<DictResult> {
   // 后端增强单任务最长 180s，前端需覆盖排队与缓存落库时间。
   const maxAttempts = options?.maxAttempts ?? 70;
   const intervalMs = options?.intervalMs ?? 3000;
   const signal = options?.signal;
+  const canUseCache = !options?.bypassCache && !params.userContext?.trim();
+
+  if (canUseCache) {
+    const cachedFull = peekFullDictionaryCache(params);
+    if (cachedFull) {
+      options?.onUpdate?.(cachedFull);
+      return cachedFull;
+    }
+  }
+
   let latest = await queryDictionary(params, signal);
   options?.onUpdate?.(latest);
 
@@ -888,7 +899,17 @@ export async function queryDictionaryWithEnrichmentPoll(
     return !hasDifyEnrichmentFields(r.payload);
   };
 
+  const cacheIfComplete = (res: DictResult) => {
+    if (!params.userContext?.trim() && isCacheableDictResult(res) && !res.fromVocabBook && !shouldKeepPolling(res)) {
+      const { inVocabulary: _ignored, ...cacheable } = res;
+      const key = getCacheKey(params);
+      writeMemoryDictCache(key, cacheable, true);
+      writeSessionDictCache(key, cacheable);
+    }
+  };
+
   if (!shouldKeepPolling(latest)) {
+    cacheIfComplete(latest);
     return latest;
   }
 
@@ -913,6 +934,7 @@ export async function queryDictionaryWithEnrichmentPoll(
       latest = next;
       options?.onUpdate?.(next);
       if (!shouldKeepPolling(next)) {
+        cacheIfComplete(next);
         return next;
       }
     } catch {
@@ -920,6 +942,7 @@ export async function queryDictionaryWithEnrichmentPoll(
       // keep polling
     }
   }
+  cacheIfComplete(latest);
   return latest;
 }
 
@@ -1119,8 +1142,8 @@ const DICT_SESSION_CACHE_MAX = 120;
 
 /** 进行中请求去重表：相同参数只保留一个 in-flight Promise */
 const requestCache = new Map<string, Promise<DictResult>>();
-/** L1 内存结果缓存 */
-const dictResultCache = new Map<string, { result: DictResult; expiresAt: number }>();
+/** L1 内存结果缓存（full=true 表示含例句/近义词等完整字段，full=false 表示来自 sessionStorage 的精简摘要） */
+const dictResultCache = new Map<string, { result: DictResult; expiresAt: number; full: boolean }>();
 
 /** 生成缓存键 */
 export function getCacheKey(params: DictQueryParams): string {
@@ -1196,14 +1219,29 @@ function writeSessionDictCache(key: string, result: DictResult): void {
   }
 }
 
-function writeMemoryDictCache(key: string, result: DictResult): void {
+function writeMemoryDictCache(key: string, result: DictResult, full: boolean = true): void {
   if (dictResultCache.has(key)) dictResultCache.delete(key);
-  dictResultCache.set(key, { result, expiresAt: Date.now() + DICT_RESULT_CACHE_TTL_MS });
+  dictResultCache.set(key, { result, expiresAt: Date.now() + DICT_RESULT_CACHE_TTL_MS, full });
   while (dictResultCache.size > DICT_MEMORY_CACHE_MAX) {
     const oldestKey = dictResultCache.keys().next().value;
     if (!oldestKey) break;
     dictResultCache.delete(oldestKey);
   }
+}
+
+function peekFullDictionaryCache(params: DictQueryParams): DictResult | null {
+  const key = getCacheKey(params);
+  const now = Date.now();
+  const mem = dictResultCache.get(key);
+  if (!mem) return null;
+  if (mem.expiresAt <= now) {
+    dictResultCache.delete(key);
+    return null;
+  }
+  if (!mem.full || !isCacheableDictResult(mem.result) || mem.result.fromVocabBook) {
+    return null;
+  }
+  return mem.result;
 }
 
 /** 同步读取 L1 内存 / L2 sessionStorage 词典缓存（零请求） */
@@ -1217,7 +1255,7 @@ export function peekDictionaryCache(params: DictQueryParams): DictResult | null 
   }
   const sess = readSessionDictCache(key);
   if (sess) {
-    writeMemoryDictCache(key, sess);
+    writeMemoryDictCache(key, sess, false);
     return sess;
   }
   return null;
