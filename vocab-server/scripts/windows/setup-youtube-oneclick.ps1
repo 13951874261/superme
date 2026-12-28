@@ -104,6 +104,36 @@ function Invoke-RemotePython([string]$PlinkPath, [string]$PythonCode) {
   return $text.Trim()
 }
 
+function Quote-WinArg([string]$Value) {
+  if ($null -eq $Value) { return '""' }
+  if ($Value.Length -gt 0 -and $Value -notmatch '[\s"]') {
+    return $Value
+  }
+  $sb = New-Object System.Text.StringBuilder
+  $null = $sb.Append('"')
+  $bsCount = 0
+  foreach ($ch in $Value.ToCharArray()) {
+    if ($ch -eq '\') {
+      $bsCount++
+    } elseif ($ch -eq '"') {
+      $null = $sb.Append('\', ($bsCount * 2 + 1))
+      $null = $sb.Append('"')
+      $bsCount = 0
+    } else {
+      if ($bsCount -gt 0) {
+        $null = $sb.Append('\', $bsCount)
+        $bsCount = 0
+      }
+      $null = $sb.Append($ch)
+    }
+  }
+  if ($bsCount -gt 0) {
+    $null = $sb.Append('\', ($bsCount * 2))
+  }
+  $null = $sb.Append('"')
+  return $sb.ToString()
+}
+
 function Start-Tunnel([string]$PlinkPath) {
   Write-Step 'Start SSH reverse tunnel (keep window minimized)'
   $existing = Get-Process plink -ErrorAction SilentlyContinue
@@ -113,13 +143,15 @@ function Start-Tunnel([string]$PlinkPath) {
   }
   $tunnelSpec = ('{0}:127.0.0.1:{1}' -f $RemoteProxyPort, $LocalProxyPort)
   $plinkArgs = @(
+    '-batch',
     '-hostkey', $HostKey,
     '-pw', $SSHPassword,
     '-N',
     '-R', $tunnelSpec,
     $ServerHost
   )
-  $proc = Start-Process -FilePath $PlinkPath -ArgumentList $plinkArgs -WindowStyle Minimized -PassThru
+  $argLine = ($plinkArgs | ForEach-Object { Quote-WinArg $_ }) -join ' '
+  $proc = Start-Process -FilePath $PlinkPath -ArgumentList $argLine -WindowStyle Minimized -PassThru
   Start-Sleep -Seconds 3
   if ($proc.HasExited) {
     throw ('SSH tunnel exited immediately (code {0}). Check SSH password in {1} and network (note: server has fail2ban).' -f $proc.ExitCode, $ConfigPath)

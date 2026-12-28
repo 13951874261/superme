@@ -49,6 +49,9 @@ assert.match(oneClickPs1, /python3 -/, 'one-click script must upload config via 
 assert.match(oneClickPs1, /youtube\.runtime\.json/, 'one-click script must write youtube.runtime.json');
 assert.match(oneClickPs1, /youtube\.cookies\.txt/, 'one-click script must write youtube.cookies.txt');
 assert.match(oneClickPs1, /runYoutubePreflight/, 'one-click script must invoke runYoutubePreflight via SSH');
+assert.match(oneClickPs1, /function Quote-WinArg/, 'one-click script must define Quote-WinArg for PS5.1 Start-Process quoting');
+assert.match(oneClickPs1, /Start-Process -FilePath \$PlinkPath -ArgumentList \$argLine/, 'Start-Process must receive pre-quoted single ArgumentList string');
+assert.match(oneClickPs1, /'-batch'/, 'plink tunnel args must include -batch');
 
 // systemd ProtectSystem=strict 需放行 config 与 secrets 写权限
 const serviceSrc = fs.readFileSync(path.join(__dirname, '../../super-agent-vocab.service'), 'utf8');

@@ -19,6 +19,7 @@ coverage/
 vocab-server/vocab.db
 vocab-server/data/
 vocab-server/secrets/
+youtube.cookies.txt
 
 # Local fixtures, release reports, and runtime-generated book outputs
 private/
