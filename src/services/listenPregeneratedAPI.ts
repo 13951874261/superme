@@ -10,6 +10,8 @@ export interface PregeneratedResponse {
   packDate?: string;
   articleStatus?: string;
   audioStatus?: string;
+  articleError?: string | null;
+  audioError?: string | null;
   article?: { body: string; vocab: unknown[]; phrases: unknown[]; fileUrl?: string | null } | null;
   audio?: { script: string; audioUrl: string } | null;
 }

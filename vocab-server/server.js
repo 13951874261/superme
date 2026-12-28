@@ -11547,9 +11547,16 @@ function getEdgeTtsCommand() {
     const parts = process.env.EDGE_TTS_BIN.trim().split(/\s+/);
     return { command: parts[0], prefixArgs: parts.slice(1) };
   }
-  const localBin = path.join(process.env.HOME || '/home/ubuntu', '.local/bin/edge-tts');
-  if (fs.existsSync(localBin)) {
-    return { command: localBin, prefixArgs: [] };
+  const candidates = Array.from(new Set([
+    process.env.HOME ? path.join(process.env.HOME, '.local/bin/edge-tts') : '',
+    '/home/ubuntu/.local/bin/edge-tts',
+    '/usr/local/bin/edge-tts',
+    '/usr/bin/edge-tts',
+  ].filter(Boolean)));
+  for (const binPath of candidates) {
+    if (fs.existsSync(binPath)) {
+      return { command: binPath, prefixArgs: [] };
+    }
   }
   return { command: 'python3', prefixArgs: ['-m', 'edge_tts'] };
 }

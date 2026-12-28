@@ -69,6 +69,8 @@ export default function ListenTab() {
   const [pregenStatus, setPregenStatus] = useState<PregenStatus | null>(null);
   const [pregenArticleStatus, setPregenArticleStatus] = useState<string | null>(null);
   const [pregenAudioStatus, setPregenAudioStatus] = useState<string | null>(null);
+  const [pregenAudioError, setPregenAudioError] = useState<string | null>(null);
+  const [pollTimedOut, setPollTimedOut] = useState(false);
   const [isBackfillSubmitting, setIsBackfillSubmitting] = useState(false);
   const [longArticleTaskId, setLongArticleTaskId] = useState<string | null>(null);
   const [listenMode, setListenMode] = useState<'auto' | 'upload'>('auto');
@@ -275,6 +277,10 @@ export default function ListenTab() {
     setPregenStatus(data.status);
     setPregenArticleStatus(data.articleStatus || null);
     setPregenAudioStatus(data.audioStatus || null);
+    setPregenAudioError(data.audioError || null);
+    if (data.status !== 'generating') {
+      setPollTimedOut(false);
+    }
     if (data.article?.body) {
       setListenMaterial(data.article.body);
     }
@@ -349,9 +355,19 @@ export default function ListenTab() {
   };
 
   useEffect(() => {
-    if (pregenStatus !== 'generating' || !theme) return undefined;
+    if (pregenStatus !== 'generating' || !theme || activeTab !== 'listen') return undefined;
     let cancelled = false;
-    const id = window.setInterval(() => {
+    let attempts = 0;
+    const MAX_POLL_ATTEMPTS = 48; // 约 120 秒上限，防止无限轮询
+    const pollOnce = () => {
+      if (cancelled) return;
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      attempts += 1;
+      if (attempts > MAX_POLL_ATTEMPTS) {
+        setPollTimedOut(true);
+        setPregenStatus((prev) => (prev === 'generating' ? (pregenArticleStatus === 'ready' ? 'partial' : 'failed') : prev));
+        return;
+      }
       void fetchPregenerated({
         theme,
         genre: listenGenre,
@@ -360,12 +376,24 @@ export default function ListenTab() {
       }).then((data) => {
         if (!cancelled) applyPregenResult(data);
       }).catch(() => { /* 下一轮再查 */ });
-    }, 2500);
+    };
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        pollOnce();
+      }
+    };
+    const id = window.setInterval(pollOnce, 2500);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
     return () => {
       cancelled = true;
       window.clearInterval(id);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
     };
-  }, [pregenStatus, theme, listenGenre, listenCefr, listenDuration]);
+  }, [pregenStatus, pregenArticleStatus, activeTab, theme, listenGenre, listenCefr, listenDuration]);
 
   useEffect(() => {
     if (!curTtsTaskId) return;
@@ -932,15 +960,28 @@ export default function ListenTab() {
               {isCacheableDuration && pregenStatus === 'partial' && pregenArticleStatus === 'ready' && pregenAudioStatus !== 'ready' && (
                 <div className="relative z-10 flex flex-wrap items-center gap-3 rounded-xl border border-white/10 bg-black/30 px-3 py-2.5">
                   <p className="text-[11px] text-white/80 flex-1 min-w-[12rem] leading-relaxed">
-                    音频尚未准备好，可单独提交后台生成。
+                    {pregenAudioStatus === 'failed' || pollTimedOut
+                      ? `音频暂未生成成功${pregenAudioError === 'generation_timeout_stale' ? '（上次生成超时）' : ''}，可点击重新后台生成，或直接使用浏览器朗读开始练习。`
+                      : '音频尚未准备好，可单独提交后台生成。'}
                   </p>
+                  {listenMaterial && (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <SpeakButton
+                        text={listenMaterial}
+                        title="使用浏览器朗读全文"
+                        className="w-7 h-7 bg-white/10 text-white hover:bg-[#FF5722]"
+                        iconClassName="w-3.5 h-3.5"
+                      />
+                      <span className="text-[10px] text-white/70">浏览器朗读</span>
+                    </div>
+                  )}
                   <button
                     type="button"
                     onClick={(e) => void submitBackfill('audio', e.currentTarget)}
                     disabled={isBackfillSubmitting}
                     className="shrink-0 bg-[#FF5722] hover:bg-[#E64A19] text-white text-[10px] font-black px-4 py-2 rounded-xl disabled:opacity-50 cursor-pointer"
                   >
-                    {isBackfillSubmitting ? '提交中…' : '后台生成音频'}
+                    {isBackfillSubmitting ? '提交中…' : (pregenAudioStatus === 'failed' || pollTimedOut ? '重新生成音频' : '后台生成音频')}
                   </button>
                 </div>
               )}

@@ -485,14 +485,54 @@ function resolveAudioStatus(row) {
   return row.status || 'missing';
 }
 
+function getStaleGeneratingMs() {
+  const raw = process.env.LISTEN_STALE_GENERATING_MS;
+  if (raw !== undefined && raw !== '') {
+    const n = Number(raw);
+    if (Number.isFinite(n) && n >= 0) return n;
+  }
+  return 5 * 60 * 1000;
+}
+
+function getAudioSynthTimeoutMs(duration) {
+  const raw = process.env.LISTEN_AUDIO_TIMEOUT_MS;
+  if (raw !== undefined && raw !== '') {
+    const n = Number(raw);
+    if (Number.isFinite(n) && n >= 0) return n;
+  }
+  return Number(duration) <= 1 ? 120 * 1000 : 300 * 1000;
+}
+
 function getPregeneratedCombo(db, raw) {
   const packDate = raw.date || dailyPackService.getPackDate();
   const parts = comboKeyParts({ ...raw, packDate, cefrLevel: raw.cefrLevel || raw.cefr });
   if (!isCacheableDuration(parts.duration)) {
     return { success: true, status: 'uncached_duration', canBackfill: false, packDate };
   }
-  const articleRow = getArticleRow(db, parts);
-  const audioRow = getAudioRow(db, parts);
+  let articleRow = getArticleRow(db, parts);
+  let audioRow = getAudioRow(db, parts);
+  const staleMs = getStaleGeneratingMs();
+  const inflightKey = listenSyncKey(parts);
+  const hasInflight = listenSyncInflight.has(inflightKey);
+  if (staleMs > 0 && !hasInflight) {
+    const now = Date.now();
+    if (articleRow && articleRow.status === 'generating' && now - Number(articleRow.updated_at || 0) > staleMs) {
+      upsertArticle(db, parts, {
+        status: 'failed',
+        source: articleRow.source || 'cron',
+        error_message: 'generation_timeout_stale',
+      });
+      articleRow = getArticleRow(db, parts);
+    }
+    if (audioRow && audioRow.status === 'generating' && now - Number(audioRow.updated_at || 0) > staleMs) {
+      upsertAudio(db, parts, {
+        status: 'failed',
+        source: audioRow.source || 'cron',
+        error_message: 'generation_timeout_stale',
+      });
+      audioRow = getAudioRow(db, parts);
+    }
+  }
   const articleStatus = resolveArticleStatus(articleRow);
   const audioStatus = resolveAudioStatus(audioRow);
 
@@ -511,6 +551,8 @@ function getPregeneratedCombo(db, raw) {
     packDate,
     articleStatus,
     audioStatus,
+    articleError: articleRow?.error_message || null,
+    audioError: audioRow?.error_message || null,
     article: articleStatus === 'ready' ? {
       body: articleRow.body_text,
       vocab: articleRow.vocab_json ? JSON.parse(articleRow.vocab_json) : [],
@@ -541,7 +583,13 @@ function startListenSyncFromLongArticleIfNeeded(db, raw) {
   });
   const comboRaw = { ...raw, date: packDate, cefrLevel: parts.cefrLevel };
   const combo = getPregeneratedCombo(db, comboRaw);
-  if (combo.status === 'ready' || combo.status === 'generating' || !isCacheableDuration(parts.duration)) {
+  if (
+    combo.status === 'ready'
+    || combo.status === 'generating'
+    || combo.articleStatus === 'failed'
+    || combo.audioStatus === 'failed'
+    || !isCacheableDuration(parts.duration)
+  ) {
     return { started: false, combo, promise: Promise.resolve(combo) };
   }
   const extracted = getExtractedArticleRow(db, parts);
@@ -1002,18 +1050,30 @@ async function generateOneCombo(db, raw, { source = 'cron', only = 'both' } = {}
   if (only === 'both' || only === 'article') {
     upsertArticle(db, parts, { status: 'generating', source });
     try {
-      const rawScript = await generators.generateLongScript({
-        theme: parts.theme,
-        genre: parts.genre,
-        cefr_level: parts.cefrLevel,
-        duration: String(parts.duration),
-        history_exclude: parts.historyExclude,
-        user_flaws: parts.userFlaws,
-        user_current_profile: parts.userCurrentProfile,
-        userId: parts.userId,
-      });
-      script = typeof rawScript === 'string' ? rawScript : String(rawScript || '');
-      if (!isUsableLongArticle(script)) {
+      let usable = false;
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        const rawScript = await generators.generateLongScript({
+          theme: parts.theme,
+          genre: parts.genre,
+          cefr_level: parts.cefrLevel,
+          duration: String(parts.duration),
+          history_exclude: parts.historyExclude,
+          user_flaws: parts.userFlaws,
+          user_current_profile: parts.userCurrentProfile,
+          userId: parts.userId,
+        });
+        script = typeof rawScript === 'string' ? rawScript : String(rawScript || '');
+        if (isUsableLongArticle(script)) {
+          usable = true;
+          break;
+        }
+        if (attempt === 1) {
+          console.warn(
+            `[DailyListen] think_only_article retry=1 user=${parts.userId} ${parts.genre}/${parts.cefrLevel}/${parts.duration}m`,
+          );
+        }
+      }
+      if (!usable) {
         throw new Error('think_only_article');
       }
       let { vocab, phrases, sentences } = parseVocabFromRaw(stripThinkTags(script));
@@ -1112,10 +1172,16 @@ async function generateOneCombo(db, raw, { source = 'cron', only = 'both' } = {}
     try {
       const audioPath = path.join(userDirAu, `${baseName}.mp3`);
       const voiceId = listenPrefsService.getListenVoiceId(db, parts.userId);
-      await generators.synthesizeAudioFile(script, audioPath, {
+      const audioTimeoutMs = getAudioSynthTimeoutMs(parts.duration);
+      const synthPromise = generators.synthesizeAudioFile(script, audioPath, {
         userId: parts.userId,
         voiceId,
       });
+      if (audioTimeoutMs > 0) {
+        await raceWithTimeout(synthPromise, audioTimeoutMs, 'synthesizeAudioFile');
+      } else {
+        await synthPromise;
+      }
       const audioUrl = `/api/daily_listen_audio/${parts.userId}/${baseName}.mp3`;
       upsertAudio(db, parts, {
         status: 'ready',
@@ -1944,6 +2010,8 @@ module.exports = {
   stripMarkdownJsonFence,
   upsertExtractedArticleMirror,
   getExtractVocabTimeoutMs,
+  getStaleGeneratingMs,
+  getAudioSynthTimeoutMs,
   raceWithTimeout,
   generateOneCombo,
   backfillVocabForCombo,
