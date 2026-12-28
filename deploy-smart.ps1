@@ -385,8 +385,50 @@ try {
         Remove-Item $backendStage, $backendArchive -Recurse -Force -ErrorAction SilentlyContinue
 
         Write-Host "  -> Syncing unified upstream endpoints to /etc/super-agent/vocab.env" -ForegroundColor DarkCyan
-        $alignCmd = 'sudo sed -i -E "s|^(FETCH_ENDPOINT_BASE)=.*|\1=https://fet.234124123.xyz/v1|; s|^(TTS_API_URL)=.*|\1=https://fet.234124123.xyz/v1/audio/speech|; s|^(TTS_API_FALLBACK_URL)=.*|\1=https://fet.234124123.xyz/v1/audio/speech|; s|^(IMAGE_GEN_FALLBACK_URL)=.*|\1=https://fet.234124123.xyz/v1|; s|^(LLM_URL)=.*|\1=https://fet.234124123.xyz/v1/chat/completions|" /etc/super-agent/vocab.env'
+        $alignCmd = 'sudo sed -i -E "s|^(FETCH_ENDPOINT_BASE)=.*|\1=https://fet.234124123.xyz/v1|; s|^(TTS_API_URL)=.*|\1=http://192.210.136.140:20128/v1/audio/speech|; s|^(TTS_API_FALLBACK_URL)=.*|\1=http://192.210.136.140:20128/v1/audio/speech|; s|^(IMAGE_GEN_FALLBACK_URL)=.*|\1=https://fet.234124123.xyz/v1|; s|^(LLM_URL)=.*|\1=https://fet.234124123.xyz/v1/chat/completions|" /etc/super-agent/vocab.env'
         Invoke-RemoteCommand $alignCmd
+        Write-Host "  -> Syncing TTS config from local .env to /etc/super-agent/vocab.env (no secrets in command args)" -ForegroundColor DarkCyan
+        $syncTtsPy = @'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+keys = ("TTS_API_URL", "TTS_API_FALLBACK_URL", "TTS_API_KEY")
+vals = {}
+with open(src, "r", encoding="utf-8") as f:
+    for raw in f:
+        line = raw.strip()
+        for k in keys:
+            if line.startswith(k + "="):
+                val = line.split("=", 1)[1].strip()
+                if val:
+                    vals[k] = val
+                break
+if vals:
+    with open(dst, "r", encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    seen = set()
+    out = []
+    for line in lines:
+        matched = False
+        for k, v in vals.items():
+            if line.startswith(k + "="):
+                out.append(f"{k}={v}")
+                seen.add(k)
+                matched = True
+                break
+        if not matched:
+            out.append(line)
+    for k, v in vals.items():
+        if k not in seen:
+            out.append(f"{k}={v}")
+    with open(dst, "w", encoding="utf-8") as f:
+        f.write("\n".join(out) + "\n")
+    print("Synced TTS env keys:", ", ".join(sorted(vals.keys())))
+else:
+    print("No non-empty TTS env keys found in staged .env; skipped.")
+'@
+        $syncTtsPyB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($syncTtsPy))
+        $syncTtsEnvCmd = "if [ -f $remoteReleaseRoot/backend-stage/.env ] && [ -f /etc/super-agent/vocab.env ]; then sudo cp /etc/super-agent/vocab.env $remoteReleaseRoot/vocab.env.previous && echo $syncTtsPyB64 | base64 -d | sudo python3 - $remoteReleaseRoot/backend-stage/.env /etc/super-agent/vocab.env; fi && rm -rf $remoteReleaseRoot/backend-stage"
+        Invoke-RemoteCommand $syncTtsEnvCmd
         Write-Host "  -> Preserving other server-managed /etc/super-agent/vocab.env keys" -ForegroundColor DarkGreen
 
         $runFixOldVocab = $false
@@ -484,7 +526,7 @@ catch {
     if ($nginxConfigTouched) { try { Invoke-RemoteCommand "if [ -f $remoteReleaseRoot/nginx.previous ]; then sudo cp $remoteReleaseRoot/nginx.previous /etc/nginx/sites-available/app.liujingzhuwo.site && sudo ln -sfn /etc/nginx/sites-available/app.liujingzhuwo.site /etc/nginx/sites-enabled/app.liujingzhuwo.site && sudo nginx -t && sudo systemctl reload nginx; fi" } catch { $rollbackErrors += $_.Exception.Message } }
     if ($frontendSwapped) { try { Invoke-RemoteCommand "if [ -d $remoteReleaseRoot/dist.previous ]; then sudo rm -rf $RemoteWebRoot/dist && sudo mv $remoteReleaseRoot/dist.previous $RemoteWebRoot/dist; fi" } catch { $rollbackErrors += $_.Exception.Message } }
     if ($serviceConfigTouched) { try { Invoke-RemoteCommand "if [ -f $remoteReleaseRoot/super-agent-vocab.service ]; then sudo cp $remoteReleaseRoot/super-agent-vocab.service /etc/systemd/system/super-agent-vocab.service && sudo systemctl daemon-reload; fi" } catch { $rollbackErrors += $_.Exception.Message } }
-    if ($backendTouched) { try { Invoke-RemoteCommand "sudo systemctl stop super-agent-vocab.service; rm -rf $RemoteApiRoot.failed; mv $RemoteApiRoot $RemoteApiRoot.failed; cp -a $remoteReleaseRoot/backend $RemoteApiRoot; cp $remoteReleaseRoot/vocab.db /var/lib/super-agent/vocab.db; sudo systemctl restart super-agent-vocab.service" } catch { $rollbackErrors += $_.Exception.Message } }
+    if ($backendTouched) { try { Invoke-RemoteCommand "sudo systemctl stop super-agent-vocab.service; rm -rf $RemoteApiRoot.failed; mv $RemoteApiRoot $RemoteApiRoot.failed; cp -a $remoteReleaseRoot/backend $RemoteApiRoot; cp $remoteReleaseRoot/vocab.db /var/lib/super-agent/vocab.db; if [ -f $remoteReleaseRoot/vocab.env.previous ]; then sudo cp $remoteReleaseRoot/vocab.env.previous /etc/super-agent/vocab.env; fi; sudo systemctl restart super-agent-vocab.service" } catch { $rollbackErrors += $_.Exception.Message } }
     if ($rollbackErrors.Count) { throw "Deployment and rollback failed: $($rollbackErrors -join '; ')" }
     throw
 }
