@@ -26,10 +26,16 @@ assert.strictEqual(llm.getLlmKey('sk-aow2api-your-custom-key'), llm.DEFAULT_LLM_
 assert.strictEqual(llm.getLlmKey(''), llm.DEFAULT_LLM_KEY, 'empty override must return default (empty)');
 assert.ok(!serverSrc.includes('https://23.95.214.232/v1/chat/completions'), 'server.js must not hardcode old chat completions');
 
-assert.ok(webSrc.includes("FETCH_ENDPOINT_BASE || 'https://fet.234124123.xyz/v1'"), 'web fetch default must use the confirmed upstream');
+const articleSrc = fs.readFileSync(path.join(root, 'services/webArticleExtractor.js'), 'utf8');
+assert.ok(webSrc.includes("FETCH_ENDPOINT_BASE || 'http://192.210.136.140:20128/v1'"), 'web fetch default must use the confirmed Firecrawl upstream');
+assert.ok(articleSrc.includes("FETCH_ENDPOINT_BASE || 'http://192.210.136.140:20128/v1'"), 'web article extractor default must use the confirmed Firecrawl upstream');
 assert.ok(webSrc.includes("model: 'firecrawl'"), 'web fetch model must be firecrawl');
 assert.ok(webSrc.includes('process.env.DIFY_FETCH_API_KEY'), 'web fetch key must come from the environment');
 assert.ok(!webSrc.includes("DIFY_FETCH_API_KEY || '"), 'web fetch must not contain a default API key');
+assert.ok(!webSrc.includes('sk-d2c5fb65'), 'webFetcher must not contain hardcoded router key');
+assert.ok(!webSrc.includes('4dbea06485e3'), 'webFetcher must not contain hardcoded crawl4ai token');
+assert.ok(!articleSrc.includes('sk-d2c5fb65'), 'webArticleExtractor must not contain hardcoded router key');
+assert.ok(!articleSrc.includes('4dbea06485e3'), 'webArticleExtractor must not contain hardcoded crawl4ai token');
 assert.ok(webSrc.includes("parsed.protocol === 'https:'"), 'web fetch must pick http/https by protocol');
 assert.ok(webSrc.includes('postJsonWithRetry('), 'web fetch must retry transient upstream errors');
 

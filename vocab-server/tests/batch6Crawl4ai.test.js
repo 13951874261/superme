@@ -60,6 +60,7 @@ test('fetchUrlContent uses Crawl4AI /md with Bearer token when configured (strin
 
 test('fetchAndExtractWebArticle uses Crawl4AI /md, strips noise, and handles headingless pages', async () => {
   await withEnv({
+    DIFY_FETCH_API_KEY: undefined,
     CRAWL4AI_BASE_URL: 'https://crawl.234124123.xyz',
     CRAWL4AI_API_TOKEN: 'unit-test-crawl-token',
     AOW_CRAWL_API_KEY: undefined,
@@ -128,6 +129,7 @@ test('redacted placeholder token is ignored and never sent as Bearer token', asy
 
 test('DataDome/captcha 502 throws ANTI_BOT_BLOCKED with Chinese message and skipFallback=true', async () => {
   await withEnv({
+    DIFY_FETCH_API_KEY: undefined,
     CRAWL4AI_BASE_URL: 'https://crawl.234124123.xyz',
     CRAWL4AI_API_TOKEN: 'unit-test-crawl-token',
   }, async () => {
@@ -153,4 +155,166 @@ test('DataDome/captcha 502 throws ANTI_BOT_BLOCKED with Chinese message and skip
   );
   assert.match(route, /ANTI_BOT_BLOCKED/);
   assert.match(route, /skipFallback/);
+});
+
+test('fetchUrlContent prioritizes Firecrawl /v1/web/fetch over Crawl4AI /md and parses content.text', async () => {
+  await withEnv({
+    FETCH_ENDPOINT_BASE: 'http://192.210.136.140:20128/v1',
+    DIFY_FETCH_API_KEY: 'primary-firecrawl-key',
+    CRAWL4AI_BASE_URL: 'https://crawl.234124123.xyz',
+    CRAWL4AI_API_TOKEN: 'fallback-crawl-token',
+    AOW_CRAWL_API_KEY: undefined,
+  }, async () => {
+    const calls = [];
+    const r = await fetchUrlContent('https://en.wikipedia.org/wiki/Newspaper', {
+      validateUrl: async () => true,
+      postJsonWithRetry: async (url, headers, body) => {
+        calls.push({ url, auth: headers.Authorization, body: JSON.parse(body) });
+        return {
+          status: 200,
+          text: JSON.stringify({
+            provider: 'firecrawl',
+            title: 'Newspaper - Wikipedia',
+            content: { format: 'markdown', text: '# Newspaper\n\nA newspaper is a periodical publication.', length: 48 },
+          }),
+        };
+      },
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, 'http://192.210.136.140:20128/v1/web/fetch');
+    assert.equal(calls[0].auth, 'Bearer primary-firecrawl-key');
+    assert.deepEqual(calls[0].body, {
+      model: 'firecrawl',
+      url: 'https://en.wikipedia.org/wiki/Newspaper',
+      format: 'markdown',
+      max_characters: 0,
+    });
+    assert.equal(r.title, 'Newspaper - Wikipedia');
+    assert.match(r.markdown, /periodical publication/);
+  });
+});
+
+test('fetchUrlContent falls back to Crawl4AI /md when primary Firecrawl fails', async () => {
+  await withEnv({
+    FETCH_ENDPOINT_BASE: 'http://192.210.136.140:20128/v1',
+    DIFY_FETCH_API_KEY: 'primary-firecrawl-key',
+    CRAWL4AI_BASE_URL: 'https://crawl.234124123.xyz',
+    CRAWL4AI_API_TOKEN: 'fallback-crawl-token',
+    AOW_CRAWL_API_KEY: undefined,
+  }, async () => {
+    const calls = [];
+    const r = await fetchUrlContent('https://en.wikipedia.org/wiki/Newspaper', {
+      validateUrl: async () => true,
+      postJsonWithRetry: async (url, headers, body) => {
+        calls.push({ url, auth: headers.Authorization, body: JSON.parse(body) });
+        if (calls.length === 1) return { status: 502, text: 'upstream unavailable' };
+        return {
+          status: 200,
+          text: JSON.stringify({
+            success: true,
+            markdown: '# Newspaper\n\nFallback body returned by Crawl4AI.',
+          }),
+        };
+      },
+    });
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].url, 'http://192.210.136.140:20128/v1/web/fetch');
+    assert.equal(calls[1].url, 'https://crawl.234124123.xyz/md');
+    assert.equal(calls[1].auth, 'Bearer fallback-crawl-token');
+    assert.deepEqual(calls[1].body, { url: 'https://en.wikipedia.org/wiki/Newspaper' });
+    assert.equal(r.title, 'Newspaper');
+    assert.match(r.markdown, /Fallback body returned by Crawl4AI/);
+  });
+});
+
+test('fetchAndExtractWebArticle prioritizes Firecrawl /v1/web/fetch when both providers are configured', async () => {
+  await withEnv({
+    FETCH_ENDPOINT_BASE: 'http://192.210.136.140:20128/v1',
+    DIFY_FETCH_API_KEY: 'primary-firecrawl-key',
+    CRAWL4AI_BASE_URL: 'https://crawl.234124123.xyz',
+    CRAWL4AI_API_TOKEN: 'fallback-crawl-token',
+    AOW_CRAWL_API_KEY: undefined,
+  }, async () => {
+    const calls = [];
+    const r = await fetchAndExtractWebArticle('https://en.wikipedia.org/wiki/Newspaper', {
+      validateUrl: async () => true,
+      postJsonWithRetry: async (url, headers, body) => {
+        calls.push({ url, auth: headers.Authorization, body: JSON.parse(body) });
+        return {
+          status: 200,
+          text: JSON.stringify({
+            provider: 'firecrawl',
+            title: 'Newspaper - Wikipedia',
+            content: {
+              format: 'markdown',
+              text: 'Skip to main content\n# Newspaper\n\nA newspaper is a periodical publication containing written information about current events.\n\n## Recommended\nIgnore this noise.',
+            },
+          }),
+        };
+      },
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, 'http://192.210.136.140:20128/v1/web/fetch');
+    assert.equal(calls[0].auth, 'Bearer primary-firecrawl-key');
+    assert.deepEqual(calls[0].body, {
+      model: 'firecrawl',
+      url: 'https://en.wikipedia.org/wiki/Newspaper',
+      format: 'markdown',
+      max_characters: 0,
+    });
+    assert.equal(r.title, 'Newspaper');
+    assert.match(r.markdown, /periodical publication/);
+    assert.doesNotMatch(r.markdown, /Skip to main content|Ignore this noise/);
+  });
+});
+
+test('fetchAndExtractWebArticle falls back to Crawl4AI, reports combined failure, and preserves ANTI_BOT_BLOCKED', async () => {
+  await withEnv({
+    FETCH_ENDPOINT_BASE: 'http://192.210.136.140:20128/v1',
+    DIFY_FETCH_API_KEY: 'primary-firecrawl-key',
+    CRAWL4AI_BASE_URL: 'https://crawl.234124123.xyz',
+    CRAWL4AI_API_TOKEN: 'fallback-crawl-token',
+    AOW_CRAWL_API_KEY: undefined,
+  }, async () => {
+    const calls = [];
+    const ok = await fetchAndExtractWebArticle('https://example.com/news', {
+      validateUrl: async () => true,
+      postJsonWithRetry: async (url) => {
+        calls.push(url);
+        if (calls.length === 1) throw new Error('ETIMEDOUT');
+        return {
+          status: 200,
+          text: JSON.stringify({
+            success: true,
+            markdown: '# Fallback Story\n\nClean content recovered from Crawl4AI fallback.',
+          }),
+        };
+      },
+    });
+    assert.deepEqual(calls, ['http://192.210.136.140:20128/v1/web/fetch', 'https://crawl.234124123.xyz/md']);
+    assert.equal(ok.title, 'Fallback Story');
+    assert.match(ok.markdown, /recovered from Crawl4AI/);
+
+    await assert.rejects(
+      () => fetchAndExtractWebArticle('https://example.com/both-fail', {
+        validateUrl: async () => true,
+        postJsonWithRetry: async (url) => ({ status: url.includes('/web/fetch') ? 502 : 503, text: 'down' }),
+      }),
+      (err) => err.skipFallback === true
+        && err.message.includes('Firecrawl fetch failed: 502')
+        && err.message.includes('Crawl4AI fallback failed: Crawl4AI crawl failed: 503')
+    );
+
+    await assert.rejects(
+      () => fetchAndExtractWebArticle('https://www.wsj.com/blocked', {
+        validateUrl: async () => true,
+        postJsonWithRetry: async (url) => (
+          url.includes('/web/fetch')
+            ? { status: 500, text: 'generic error' }
+            : { status: 502, text: JSON.stringify({ detail: 'DataDome captcha' }) }
+        ),
+      }),
+      (err) => err.code === 'ANTI_BOT_BLOCKED' && err.skipFallback === true
+    );
+  });
 });

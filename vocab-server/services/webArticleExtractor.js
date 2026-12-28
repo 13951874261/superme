@@ -140,12 +140,12 @@ function extractArticle(html, urlString) {
   return extractArticleFromMarkdown(markdown, title);
 }
 
-function isUsableCrawl4aiToken(token) {
+function isUsableSecret(token) {
   const val = String(token || '').trim();
-  return Boolean(val) && val !== '[REDACTED_SECRET]';
+  return Boolean(val) && val !== '[REDACTED_SECRET]' && val !== 'sk-aow2api-your-custom-key';
 }
 
-function extractCrawl4aiMarkdown(data) {
+function extractMarkdownFromPayload(data) {
   if (!data || typeof data !== 'object') return '';
   if (typeof data.markdown === 'string') return data.markdown;
   if (data.markdown && typeof data.markdown === 'object') {
@@ -157,7 +157,25 @@ function extractCrawl4aiMarkdown(data) {
       return data.result.markdown.fit_markdown || data.result.markdown.raw_markdown || data.result.markdown.text || '';
     }
   }
+  if (typeof data.content === 'string') return data.content;
+  if (data.content && typeof data.content === 'object') {
+    return data.content.markdown || data.content.text || '';
+  }
   return '';
+}
+
+function buildExtractedArticle(rawMd, fallbackTitle, label) {
+  const cleaned = sanitizeMarkdown(rawMd);
+  if (!cleaned || cleaned.length < 20) {
+    throw new Error(`${label} returned no readable Markdown`);
+  }
+  try {
+    return extractArticleFromMarkdown(cleaned, fallbackTitle);
+  } catch {
+    const headingMatch = cleaned.match(/^#\s+(.+)$/m);
+    const title = headingMatch ? headingMatch[1].trim() : fallbackTitle;
+    return { success: true, title, markdown: cleaned, length: cleaned.length };
+  }
 }
 
 async function fetchAndExtractWebArticle(urlString, deps = {}) {
@@ -166,53 +184,115 @@ async function fetchAndExtractWebArticle(urlString, deps = {}) {
     throw new InvalidUrlError('Web fetch failed: invalid URL or restricted network address');
   }
   const post = deps.postJsonWithRetry || postJsonWithRetry;
-  const crawl4aiToken = String(process.env.CRAWL4AI_API_TOKEN || '').trim();
-  if (isUsableCrawl4aiToken(crawl4aiToken)) {
-    const crawlBase = (process.env.CRAWL4AI_BASE_URL || 'https://crawl.234124123.xyz').replace(/\/$/, '');
-    const crawlEndpoint = `${crawlBase}/md`;
-    const crawlInsecureTls = /^(1|true)$/i.test(process.env.CRAWL4AI_INSECURE_TLS || '')
-      || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(new URL(crawlEndpoint).hostname);
-    const crawlResp = await post(
-      crawlEndpoint,
-      {
-        Authorization: `Bearer ${crawl4aiToken}`,
-        'Content-Type': 'application/json',
-      },
-      JSON.stringify({ url: urlString }),
-      crawlInsecureTls,
-      MAX_HTML_RESPONSE_BYTES,
-      { logTag: 'Crawl4AI', errorPrefix: 'Crawl4AI crawl failed' }
-    );
-    if (crawlResp.status < 200 || crawlResp.status >= 300) {
-      if (isAntiBotBlockedError(crawlResp.status, crawlResp.text)) {
-        throw createAntiBotError(crawlResp.status, crawlResp.text);
+  const primaryApiKey = process.env.DIFY_FETCH_API_KEY ? String(process.env.DIFY_FETCH_API_KEY).trim() : '';
+  const hasPrimary = isUsableSecret(primaryApiKey);
+  const crawl4aiToken = process.env.CRAWL4AI_API_TOKEN ? String(process.env.CRAWL4AI_API_TOKEN).trim() : '';
+  const hasCrawl4ai = isUsableSecret(crawl4aiToken);
+
+  if (hasPrimary || hasCrawl4ai) {
+    let primaryErr = null;
+    if (hasPrimary) {
+      const fetchBase = (process.env.FETCH_ENDPOINT_BASE || 'http://192.210.136.140:20128/v1').replace(/\/$/, '');
+      const fetchEndpoint = `${fetchBase}/web/fetch`;
+      const fetchInsecureTls = /^(1|true)$/i.test(process.env.FETCH_INSECURE_TLS || '')
+        || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(new URL(fetchEndpoint).hostname);
+      try {
+        const fetchResp = await post(
+          fetchEndpoint,
+          {
+            Authorization: `Bearer ${primaryApiKey}`,
+            'Content-Type': 'application/json',
+          },
+          JSON.stringify({
+            model: 'firecrawl',
+            url: urlString,
+            format: 'markdown',
+            max_characters: 0,
+          }),
+          fetchInsecureTls,
+          MAX_HTML_RESPONSE_BYTES,
+          { logTag: 'Firecrawl', errorPrefix: 'Firecrawl fetch failed' }
+        );
+        if (fetchResp.status < 200 || fetchResp.status >= 300) {
+          if (isAntiBotBlockedError(fetchResp.status, fetchResp.text)) {
+            throw createAntiBotError(fetchResp.status, fetchResp.text);
+          }
+          const fetchErr = new Error(`Firecrawl fetch failed: ${fetchResp.status} - ${String(fetchResp.text || '').substring(0, 500)}`);
+          fetchErr.status = fetchResp.status;
+          throw fetchErr;
+        }
+        let fetchData;
+        try {
+          fetchData = JSON.parse(fetchResp.text || '{}');
+        } catch {
+          throw new Error(`Firecrawl fetch returned non-JSON: ${String(fetchResp.text || '').substring(0, 200)}`);
+        }
+        if (fetchData.success === false) {
+          throw new Error(`Firecrawl fetch unsuccessful: ${fetchData.error || fetchData.message || 'unknown error'}`);
+        }
+        const rawMd = extractMarkdownFromPayload(fetchData);
+        const fallbackTitle = fetchData.title || fetchData.metadata?.title || 'Untitled web page';
+        return buildExtractedArticle(rawMd, fallbackTitle, 'Firecrawl');
+      } catch (err) {
+        if (!hasCrawl4ai) {
+          if (err.code === 'ANTI_BOT_BLOCKED') throw err;
+          if (err.status >= 400) err.skipFallback = true;
+          throw err;
+        }
+        primaryErr = err;
+        console.warn('[WebArticleExtractor] Primary Firecrawl failed, falling back to Crawl4AI:', err.message);
       }
-      const crawlErr = new Error(`Crawl4AI crawl failed: ${crawlResp.status} - ${String(crawlResp.text || '').substring(0, 500)}`);
-      crawlErr.status = crawlResp.status;
-      if (crawlResp.status >= 400) crawlErr.skipFallback = true;
-      throw crawlErr;
     }
-    let crawlData;
-    try {
-      crawlData = JSON.parse(crawlResp.text || '{}');
-    } catch {
-      throw new Error(`Crawl4AI crawl returned non-JSON: ${String(crawlResp.text || '').substring(0, 200)}`);
-    }
-    if (crawlData.success === false) {
-      throw new Error(`Crawl4AI crawl unsuccessful: ${crawlData.error || crawlData.message || 'unknown error'}`);
-    }
-    const rawMd = extractCrawl4aiMarkdown(crawlData);
-    const cleaned = sanitizeMarkdown(rawMd);
-    if (!cleaned || cleaned.length < 20) {
-      throw new Error('Crawl4AI returned no readable Markdown');
-    }
-    const fallbackTitle = crawlData.title || crawlData.metadata?.title || 'Untitled web page';
-    try {
-      return extractArticleFromMarkdown(cleaned, fallbackTitle);
-    } catch {
-      const headingMatch = cleaned.match(/^#\s+(.+)$/m);
-      const title = headingMatch ? headingMatch[1].trim() : fallbackTitle;
-      return { success: true, title, markdown: cleaned, length: cleaned.length };
+
+    if (hasCrawl4ai) {
+      const crawlBase = (process.env.CRAWL4AI_BASE_URL || 'https://crawl.234124123.xyz').replace(/\/$/, '');
+      const crawlEndpoint = `${crawlBase}/md`;
+      const crawlInsecureTls = /^(1|true)$/i.test(process.env.CRAWL4AI_INSECURE_TLS || '')
+        || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(new URL(crawlEndpoint).hostname);
+      try {
+        const crawlResp = await post(
+          crawlEndpoint,
+          {
+            Authorization: `Bearer ${crawl4aiToken}`,
+            'Content-Type': 'application/json',
+          },
+          JSON.stringify({ url: urlString }),
+          crawlInsecureTls,
+          MAX_HTML_RESPONSE_BYTES,
+          { logTag: 'Crawl4AI', errorPrefix: 'Crawl4AI crawl failed' }
+        );
+        if (crawlResp.status < 200 || crawlResp.status >= 300) {
+          if (isAntiBotBlockedError(crawlResp.status, crawlResp.text)) {
+            throw createAntiBotError(crawlResp.status, crawlResp.text);
+          }
+          const crawlErr = new Error(`Crawl4AI crawl failed: ${crawlResp.status} - ${String(crawlResp.text || '').substring(0, 500)}`);
+          crawlErr.status = crawlResp.status;
+          if (crawlResp.status >= 400) crawlErr.skipFallback = true;
+          throw crawlErr;
+        }
+        let crawlData;
+        try {
+          crawlData = JSON.parse(crawlResp.text || '{}');
+        } catch {
+          throw new Error(`Crawl4AI crawl returned non-JSON: ${String(crawlResp.text || '').substring(0, 200)}`);
+        }
+        if (crawlData.success === false) {
+          throw new Error(`Crawl4AI crawl unsuccessful: ${crawlData.error || crawlData.message || 'unknown error'}`);
+        }
+        const rawMd = extractMarkdownFromPayload(crawlData);
+        const fallbackTitle = crawlData.title || crawlData.metadata?.title || 'Untitled web page';
+        return buildExtractedArticle(rawMd, fallbackTitle, 'Crawl4AI');
+      } catch (err) {
+        if (err.code === 'ANTI_BOT_BLOCKED') throw err;
+        if (primaryErr) {
+          if (primaryErr.code === 'ANTI_BOT_BLOCKED') throw primaryErr;
+          const combined = new Error(`${primaryErr.message}; Crawl4AI fallback failed: ${err.message}`);
+          combined.skipFallback = true;
+          throw combined;
+        }
+        if (err.status >= 400) err.skipFallback = true;
+        throw err;
+      }
     }
   }
   const apiKey = process.env.AOW_CRAWL_API_KEY;

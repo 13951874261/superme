@@ -74,9 +74,9 @@ async function postJsonWithRetry(urlString, headers, body, insecureTls) {
   throw lastErr;
 }
 
-function isUsableCrawl4aiToken(token) {
+function isUsableSecret(token) {
   const val = String(token || '').trim();
-  return Boolean(val) && val !== '[REDACTED_SECRET]';
+  return Boolean(val) && val !== '[REDACTED_SECRET]' && val !== 'sk-aow2api-your-custom-key';
 }
 
 function extractMarkdownFromCrawlPayload(data) {
@@ -100,6 +100,10 @@ function extractMarkdownFromCrawlPayload(data) {
 
 /**
  * Fetch webpage content and convert to Markdown.
+ * Priority:
+ * 1) Firecrawl (/v1/web/fetch via FETCH_ENDPOINT_BASE + DIFY_FETCH_API_KEY)
+ * 2) Crawl4AI (/md via CRAWL4AI_BASE_URL + CRAWL4AI_API_TOKEN)
+ * 3) Legacy AOW fallback (AOW_CRAWL_ENDPOINT + AOW_CRAWL_API_KEY)
  * @param {string} urlString
  * @returns {Promise<{success: boolean, title: string, markdown: string, length: number}>}
  */
@@ -111,129 +115,148 @@ async function fetchUrlContent(urlString, deps = {}) {
     throw new InvalidUrlError('Web fetch failed: invalid URL or restricted network address');
   }
 
-  const crawl4aiToken = String(process.env.CRAWL4AI_API_TOKEN || '').trim();
-  if (isUsableCrawl4aiToken(crawl4aiToken)) {
+  const primaryApiKey = process.env.DIFY_FETCH_API_KEY ? String(process.env.DIFY_FETCH_API_KEY).trim() : '';
+  const hasPrimary = isUsableSecret(primaryApiKey);
+  const crawl4aiToken = process.env.CRAWL4AI_API_TOKEN ? String(process.env.CRAWL4AI_API_TOKEN).trim() : '';
+  const hasCrawl4ai = isUsableSecret(crawl4aiToken);
+  const aowKey = process.env.AOW_CRAWL_API_KEY ? String(process.env.AOW_CRAWL_API_KEY).trim() : '';
+  const hasAow = isUsableSecret(aowKey);
+
+  if (!hasPrimary && !hasCrawl4ai) {
+    throw new Error('Server missing DIFY_FETCH_API_KEY');
+  }
+
+  const buildResult = (data, markdownRaw) => {
+    const markdown = sanitizeMarkdown(markdownRaw);
+    let title = data.title || data.metadata?.title || '';
+    if (!title) {
+      const titleMatch = markdown.match(/^#\s+(.+)$/m);
+      title = titleMatch ? titleMatch[1].trim() : 'Untitled web page';
+    }
+    return {
+      success: true,
+      title,
+      markdown,
+      length: markdown.length,
+    };
+  };
+
+  const errors = [];
+
+  if (hasPrimary) {
+    const endpointBase = (process.env.FETCH_ENDPOINT_BASE || 'http://192.210.136.140:20128/v1').replace(/\/$/, '');
+    const fetchUrl = `${endpointBase}/web/fetch`;
+    const hostname = new URL(fetchUrl).hostname;
+    const insecureTls = process.env.FETCH_INSECURE_TLS === '1'
+      || process.env.FETCH_INSECURE_TLS === 'true'
+      || isIpHostname(hostname);
+    const body = JSON.stringify({
+      model: 'firecrawl',
+      url: urlString,
+      format: 'markdown',
+      max_characters: 0,
+    });
+    try {
+      const response = await post(fetchUrl, {
+        Authorization: `Bearer ${primaryApiKey}`,
+        'Content-Type': 'application/json',
+      }, body, insecureTls);
+      if (response.status < 200 || response.status >= 300) {
+        throw new Error(`Remote web fetch failed: ${response.status} - ${response.text}`);
+      }
+      let data = {};
+      try {
+        data = response.text ? JSON.parse(response.text) : {};
+      } catch {
+        throw new Error(`Remote web fetch returned non-JSON: ${String(response.text || '').substring(0, 200)}`);
+      }
+      if (data.success === false) {
+        throw new Error(`Remote web fetch unsuccessful: ${data.error || data.message || 'unknown error'}`);
+      }
+      const markdownRaw = extractMarkdownFromCrawlPayload(data);
+      if (!markdownRaw) {
+        throw new Error('Web page parsed but no readable text content was extracted');
+      }
+      return buildResult(data, markdownRaw);
+    } catch (err) {
+      errors.push(err);
+      if (hasCrawl4ai || hasAow) {
+        console.warn('[WebFetch] Primary Firecrawl failed, falling back:', err.message);
+      }
+    }
+  }
+
+  if (hasCrawl4ai) {
     const crawlBase = (process.env.CRAWL4AI_BASE_URL || 'https://crawl.234124123.xyz').replace(/\/$/, '');
     const crawlUrl = `${crawlBase}/md`;
     const crawlHostname = new URL(crawlUrl).hostname;
     const crawlInsecureTls = process.env.CRAWL4AI_INSECURE_TLS === '1'
       || process.env.CRAWL4AI_INSECURE_TLS === 'true'
       || isIpHostname(crawlHostname);
-    const crawlResp = await post(crawlUrl, {
-      Authorization: `Bearer ${crawl4aiToken}`,
-      'Content-Type': 'application/json',
-    }, JSON.stringify({ url: urlString }), crawlInsecureTls);
-    if (crawlResp.status < 200 || crawlResp.status >= 300) {
-      throw new Error(`Crawl4AI fetch failed: ${crawlResp.status} - ${String(crawlResp.text || '').slice(0, 300)}`);
-    }
-    let crawlData = {};
     try {
-      crawlData = crawlResp.text ? JSON.parse(crawlResp.text) : {};
-    } catch {
-      throw new Error(`Crawl4AI returned non-JSON: ${String(crawlResp.text || '').slice(0, 200)}`);
+      const crawlResp = await post(crawlUrl, {
+        Authorization: `Bearer ${crawl4aiToken}`,
+        'Content-Type': 'application/json',
+      }, JSON.stringify({ url: urlString }), crawlInsecureTls);
+      if (crawlResp.status < 200 || crawlResp.status >= 300) {
+        throw new Error(`Crawl4AI fetch failed: ${crawlResp.status} - ${String(crawlResp.text || '').slice(0, 300)}`);
+      }
+      let crawlData = {};
+      try {
+        crawlData = crawlResp.text ? JSON.parse(crawlResp.text) : {};
+      } catch {
+        throw new Error(`Crawl4AI returned non-JSON: ${String(crawlResp.text || '').slice(0, 200)}`);
+      }
+      if (crawlData.success === false) {
+        throw new Error(`Crawl4AI crawl unsuccessful: ${crawlData.error || crawlData.message || 'unknown error'}`);
+      }
+      const crawlMarkdown = extractMarkdownFromCrawlPayload(crawlData);
+      if (!crawlMarkdown) {
+        throw new Error('Web page parsed but no readable text content was extracted');
+      }
+      return buildResult(crawlData, crawlMarkdown);
+    } catch (err) {
+      errors.push(err);
+      if (hasAow) {
+        console.warn('[WebFetch] Crawl4AI failed, falling back to AOW:', err.message);
+      }
     }
-    if (crawlData.success === false) {
-      throw new Error(`Crawl4AI crawl unsuccessful: ${crawlData.error || crawlData.message || 'unknown error'}`);
-    }
-    let crawlMarkdown = extractMarkdownFromCrawlPayload(crawlData);
-    if (!crawlMarkdown) {
-      throw new Error('Web page parsed but no readable text content was extracted');
-    }
-    crawlMarkdown = sanitizeMarkdown(crawlMarkdown);
-    let crawlTitle = crawlData.title || crawlData.metadata?.title || '';
-    if (!crawlTitle) {
-      const titleMatch = crawlMarkdown.match(/^#\s+(.+)$/m);
-      crawlTitle = titleMatch ? titleMatch[1].trim() : 'Untitled web page';
-    }
-    return {
-      success: true,
-      title: crawlTitle,
-      markdown: crawlMarkdown,
-      length: crawlMarkdown.length,
-    };
   }
 
-  const apiKey = process.env.DIFY_FETCH_API_KEY;
-  if (!apiKey) throw new Error('Server missing DIFY_FETCH_API_KEY');
-  const endpointBase = (process.env.FETCH_ENDPOINT_BASE || 'https://fet.234124123.xyz/v1').replace(/\/$/, '');
-  const fetchUrl = `${endpointBase}/web/fetch`;
-  const hostname = new URL(fetchUrl).hostname;
-  const insecureTls = process.env.FETCH_INSECURE_TLS === '1'
-    || process.env.FETCH_INSECURE_TLS === 'true'
-    || isIpHostname(hostname);
-
-  const body = JSON.stringify({
-    model: 'firecrawl',
-    url: urlString,
-    format: 'markdown',
-    max_characters: 0,
-  });
-
-  let primaryError = null;
-  let response;
-  try {
-    response = await post(fetchUrl, {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-    }, body, insecureTls);
-    if (response.status < 200 || response.status >= 300) {
-      throw new Error(`Remote web fetch failed: ${response.status} - ${response.text}`);
-    }
-  } catch (error) {
-    primaryError = error;
-    const aowKey = process.env.AOW_CRAWL_API_KEY;
+  if (hasAow) {
     const aowUrl = process.env.AOW_CRAWL_ENDPOINT || 'https://aow2.234124123.xyz/aow/crawl';
-    if (!aowKey) throw primaryError;
     const aowHostname = new URL(aowUrl).hostname;
     const aowInsecureTls = process.env.AOW_CRAWL_INSECURE_TLS === '1'
       || process.env.AOW_CRAWL_INSECURE_TLS === 'true'
       || isIpHostname(aowHostname);
     try {
-      response = await post(aowUrl, {
+      const aowResp = await post(aowUrl, {
         Authorization: `Bearer ${aowKey}`,
         'Content-Type': 'application/json',
       }, JSON.stringify({ url: urlString }), aowInsecureTls);
-      if (response.status < 200 || response.status >= 300) {
-        throw new Error(`AOW crawl failed: ${response.status} - ${response.text}`);
+      if (aowResp.status < 200 || aowResp.status >= 300) {
+        throw new Error(`AOW crawl failed: ${aowResp.status} - ${aowResp.text}`);
       }
+      let aowData = {};
+      try {
+        aowData = aowResp.text ? JSON.parse(aowResp.text) : {};
+      } catch {
+        throw new Error(`Remote web fetch returned non-JSON: ${String(aowResp.text || '').substring(0, 200)}`);
+      }
+      const aowMarkdown = extractMarkdownFromCrawlPayload(aowData);
+      if (!aowMarkdown) {
+        throw new Error('Web page parsed but no readable text content was extracted');
+      }
+      return buildResult(aowData, aowMarkdown);
     } catch (fallbackError) {
-      throw new Error(`${primaryError.message}; AOW fallback failed: ${fallbackError.message}`);
+      errors.push(new Error(`AOW fallback failed: ${fallbackError.message}`));
     }
   }
 
-  let data = {};
-  try {
-    data = response.text ? JSON.parse(response.text) : {};
-  } catch (err) {
-    throw new Error(`Remote web fetch returned non-JSON: ${response.text.substring(0, 200)}`);
+  if (errors.length === 1) {
+    throw errors[0];
   }
-
-  let markdown = '';
-  if (typeof data.markdown === 'string') {
-    markdown = data.markdown;
-  } else if (typeof data.content === 'string') {
-    markdown = data.content;
-  } else if (data.content && typeof data.content === 'object') {
-    markdown = data.content.markdown || data.content.text || '';
-  }
-  if (!markdown) {
-    throw new Error('Web page parsed but no readable text content was extracted');
-  }
-
-  markdown = sanitizeMarkdown(markdown);
-
-  let title = data.title;
-  if (!title) {
-    const titleMatch = markdown.match(/^#\s+(.+)$/m);
-    title = titleMatch ? titleMatch[1].trim() : 'Untitled web page';
-  }
-
-  return {
-    success: true,
-    title,
-    markdown,
-    length: markdown.length,
-  };
+  throw new Error(errors.map((e) => e.message).join('; '));
 }
 
 module.exports = { fetchUrlContent, extractMarkdownFromCrawlPayload };

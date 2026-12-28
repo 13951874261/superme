@@ -132,6 +132,7 @@ if ($Force) {
                 'vocab-server/services/insightScenarioFallbacks.json',
                 'vocab-server/services/insightScenarioScript.js',
                 'vocab-server/services/webFetcher.js',
+                'vocab-server/services/webArticleExtractor.js',
                 'vocab-server/services/vaultRefine.js',
                 'vocab-server/services/vaultRefineDepthQuality.js',
                 'vocab-server/services/moduleHardnessQuality.js',
@@ -315,6 +316,7 @@ try {
                 'vocab-server/services/insightScenarioFallbacks.json',
                 'vocab-server/services/insightScenarioScript.js',
                 'vocab-server/services/webFetcher.js',
+                'vocab-server/services/webArticleExtractor.js',
                 'vocab-server/services/vaultRefine.js',
                 'vocab-server/services/vaultRefineDepthQuality.js',
                 'vocab-server/services/moduleHardnessQuality.js',
@@ -385,13 +387,13 @@ try {
         Remove-Item $backendStage, $backendArchive -Recurse -Force -ErrorAction SilentlyContinue
 
         Write-Host "  -> Syncing unified upstream endpoints to /etc/super-agent/vocab.env" -ForegroundColor DarkCyan
-        $alignCmd = 'sudo sed -i -E "s|^(FETCH_ENDPOINT_BASE)=.*|\1=https://fet.234124123.xyz/v1|; s|^(TTS_API_URL)=.*|\1=http://192.210.136.140:20128/v1/audio/speech|; s|^(TTS_API_FALLBACK_URL)=.*|\1=http://192.210.136.140:20128/v1/audio/speech|; s|^(IMAGE_GEN_FALLBACK_URL)=.*|\1=https://fet.234124123.xyz/v1|; s|^(LLM_URL)=.*|\1=https://fet.234124123.xyz/v1/chat/completions|" /etc/super-agent/vocab.env'
+        $alignCmd = 'sudo sed -i -E "s|^(FETCH_ENDPOINT_BASE)=.*|\1=http://192.210.136.140:20128/v1|; s|^(TTS_API_URL)=.*|\1=http://192.210.136.140:20128/v1/audio/speech|; s|^(TTS_API_FALLBACK_URL)=.*|\1=http://192.210.136.140:20128/v1/audio/speech|; s|^(IMAGE_GEN_FALLBACK_URL)=.*|\1=https://fet.234124123.xyz/v1|; s|^(LLM_URL)=.*|\1=https://fet.234124123.xyz/v1/chat/completions|" /etc/super-agent/vocab.env'
         Invoke-RemoteCommand $alignCmd
-        Write-Host "  -> Syncing TTS config from local .env to /etc/super-agent/vocab.env (no secrets in command args)" -ForegroundColor DarkCyan
+        Write-Host "  -> Syncing TTS & WebFetch config from local .env to /etc/super-agent/vocab.env (no secrets in command args)" -ForegroundColor DarkCyan
         $syncTtsPy = @'
 import sys
 src, dst = sys.argv[1], sys.argv[2]
-keys = ("TTS_API_URL", "TTS_API_FALLBACK_URL", "TTS_API_KEY")
+keys = ("TTS_API_URL", "TTS_API_FALLBACK_URL", "TTS_API_KEY", "FETCH_ENDPOINT_BASE", "DIFY_FETCH_API_KEY", "CRAWL4AI_BASE_URL", "CRAWL4AI_API_TOKEN")
 vals = {}
 with open(src, "r", encoding="utf-8") as f:
     for raw in f:
@@ -422,12 +424,12 @@ if vals:
             out.append(f"{k}={v}")
     with open(dst, "w", encoding="utf-8") as f:
         f.write("\n".join(out) + "\n")
-    print("Synced TTS env keys:", ", ".join(sorted(vals.keys())))
+    print("Synced TTS/WebFetch env keys:", ", ".join(sorted(vals.keys())))
 else:
-    print("No non-empty TTS env keys found in staged .env; skipped.")
+    print("No non-empty TTS/WebFetch env keys found in staged .env; skipped.")
 '@
         $syncTtsPyB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($syncTtsPy))
-        $syncTtsEnvCmd = "if [ -f $remoteReleaseRoot/backend-stage/.env ] && sudo test -f /etc/super-agent/vocab.env; then sudo cp /etc/super-agent/vocab.env $remoteReleaseRoot/vocab.env.previous && echo $syncTtsPyB64 | base64 -d | sudo python3 - $remoteReleaseRoot/backend-stage/.env /etc/super-agent/vocab.env; else echo 'TTS env sync skipped (missing staged .env or /etc/super-agent/vocab.env)'; fi && rm -rf $remoteReleaseRoot/backend-stage"
+        $syncTtsEnvCmd = "if [ -f $remoteReleaseRoot/backend-stage/.env ] && sudo test -f /etc/super-agent/vocab.env; then sudo cp /etc/super-agent/vocab.env $remoteReleaseRoot/vocab.env.previous && echo $syncTtsPyB64 | base64 -d | sudo python3 - $remoteReleaseRoot/backend-stage/.env /etc/super-agent/vocab.env; else echo 'TTS/WebFetch env sync skipped (missing staged .env or /etc/super-agent/vocab.env)'; fi && rm -rf $remoteReleaseRoot/backend-stage"
         Invoke-RemoteCommand $syncTtsEnvCmd
         Write-Host "  -> Preserving other server-managed /etc/super-agent/vocab.env keys" -ForegroundColor DarkGreen
 
