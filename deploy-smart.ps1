@@ -427,7 +427,7 @@ else:
     print("No non-empty TTS env keys found in staged .env; skipped.")
 '@
         $syncTtsPyB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($syncTtsPy))
-        $syncTtsEnvCmd = "if [ -f $remoteReleaseRoot/backend-stage/.env ] && [ -f /etc/super-agent/vocab.env ]; then sudo cp /etc/super-agent/vocab.env $remoteReleaseRoot/vocab.env.previous && echo $syncTtsPyB64 | base64 -d | sudo python3 - $remoteReleaseRoot/backend-stage/.env /etc/super-agent/vocab.env; fi && rm -rf $remoteReleaseRoot/backend-stage"
+        $syncTtsEnvCmd = "if [ -f $remoteReleaseRoot/backend-stage/.env ] && sudo test -f /etc/super-agent/vocab.env; then sudo cp /etc/super-agent/vocab.env $remoteReleaseRoot/vocab.env.previous && echo $syncTtsPyB64 | base64 -d | sudo python3 - $remoteReleaseRoot/backend-stage/.env /etc/super-agent/vocab.env; else echo 'TTS env sync skipped (missing staged .env or /etc/super-agent/vocab.env)'; fi && rm -rf $remoteReleaseRoot/backend-stage"
         Invoke-RemoteCommand $syncTtsEnvCmd
         Write-Host "  -> Preserving other server-managed /etc/super-agent/vocab.env keys" -ForegroundColor DarkGreen
 
