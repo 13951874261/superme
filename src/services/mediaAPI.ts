@@ -203,3 +203,7 @@ export function resolveMediaDownloadUrl(asset: MediaAsset): string {
   if (!asset.downloadUrl) return '';
   return asset.downloadUrl.startsWith('http') ? asset.downloadUrl : `${API_BASE}${asset.downloadUrl}`;
 }
+
+export function getChromeExtensionDownloadUrl(): string {
+  return `${API_BASE}/api/materials/chrome-extension.zip`;
+}

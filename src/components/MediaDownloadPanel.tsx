@@ -12,6 +12,7 @@ import {
   Link,
   Loader2,
   Play,
+  Puzzle,
   RefreshCw,
   Sparkles,
   Trash2,
@@ -22,6 +23,7 @@ import YoutubeSetupGuideModal from './YoutubeSetupGuideModal';
 import {
   acquireMedia,
   deleteMediaAsset,
+  getChromeExtensionDownloadUrl,
   getMediaAsset,
   isSupportedLocalMediaFile,
   listMediaAssets,
@@ -71,6 +73,7 @@ export default function MediaDownloadPanel({
   const [statusText, setStatusText] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isDragActive, setIsDragActive] = useState(false);
+  const [showExtSteps, setShowExtSteps] = useState(false);
   const [showAdminCompat, setShowAdminCompat] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -306,6 +309,43 @@ export default function MediaDownloadPanel({
               支持 .mp3 / .m4a / .wav / .mp4 / .mov / .srt / .vtt / .txt（单文件 ≤ {MAX_LOCAL_MEDIA_MB}MB）
             </p>
           </div>
+        </div>
+
+        <div className="rounded-xl border border-indigo-100 bg-indigo-50/70 p-3 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-start gap-2 min-w-0">
+              <Puzzle className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <p className="text-xs font-bold text-indigo-950">浏览器采集插件（推荐：YouTube / B站 一键采集提纯）</p>
+                <p className="text-[10px] text-indigo-700/80">在您的 Chrome 内直接抓取字幕，免 SSH 隧道与 Cookie 配置</p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <a
+                href={getChromeExtensionDownloadUrl()}
+                download="SuperAgent-Chrome采集插件.zip"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-[10px] font-bold transition-colors"
+              >
+                <Download className="w-3 h-3" />
+                下载插件包
+              </a>
+              <button
+                type="button"
+                onClick={() => setShowExtSteps((v) => !v)}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-white hover:bg-indigo-100/70 text-indigo-700 border border-indigo-200 rounded-lg text-[10px] font-bold cursor-pointer"
+              >
+                {showExtSteps ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                3 步安装说明
+              </button>
+            </div>
+          </div>
+          {showExtSteps && (
+            <ol className="list-decimal list-inside space-y-1 text-[11px] text-indigo-900 bg-white/80 border border-indigo-100 rounded-lg px-3 py-2 leading-relaxed">
+              <li>解压 <code className="text-[10px] bg-indigo-50 px-1 py-0.5 rounded">SuperAgent-Chrome采集插件.zip</code> 到固定文件夹（请勿删除该文件夹）。</li>
+              <li>在 Chrome 地址栏输入 <code className="text-[10px] bg-indigo-50 px-1 py-0.5 rounded">chrome://extensions</code> 并开启右上角「开发者模式」。</li>
+              <li>点击「加载已解压的扩展程序」选中解压目录；观看 YouTube / B站 视频时点插件图标即可「一键采集并提纯」。</li>
+            </ol>
+          )}
         </div>
       </div>
 

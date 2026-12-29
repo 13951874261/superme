@@ -20,6 +20,8 @@ const {
 } = require('./mediaAssetService');
 
 const MAX_LOCAL_MEDIA_BYTES = (parseInt(process.env.MAX_VIDEO_UPLOAD_MB, 10) || 200) * 1024 * 1024;
+const MAX_TRANSCRIPT_CHARS = 300_000;
+const ALLOWED_TRANSCRIPT_SOURCES = new Set(['chrome_extension', 'youtube_caption', 'bilibili_caption', 'local_upload']);
 
 const VIDEO_EXTS = new Set(['.mp4', '.mov', '.mkv', '.webm', '.m4v', '.avi']);
 const AUDIO_EXTS = new Set(['.mp3', '.m4a', '.wav', '.ogg', '.aac', '.flac']);
@@ -598,13 +600,85 @@ async function dispatchAssetToProcessing({
   return { taskId: task.id, status: task.status, mode: asset.kind };
 }
 
+function sanitizeHttpSourceUrl(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return '';
+  try {
+    const parsed = new URL(s);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '';
+    }
+    return parsed.toString().slice(0, 2048);
+  } catch {
+    return '';
+  }
+}
+
+function importTranscriptMediaAsset({
+  db,
+  userId,
+  title,
+  text,
+  sourceUrl = '',
+  durationSec = 0,
+  format = 'txt',
+  sourceType = 'chrome_extension',
+}) {
+  const fmt = String(format || 'txt').trim().toLowerCase().replace(/^\./, '');
+  let transcriptText = '';
+  if (fmt === 'json3' || fmt === 'xml') {
+    transcriptText = parseYoutubeTimedText(text);
+  } else if (fmt === 'srt' || fmt === 'vtt') {
+    transcriptText = parseSubtitleToPlainText(text, `.${fmt}`);
+  } else {
+    transcriptText = parseSubtitleToPlainText(text, '.txt');
+  }
+
+  if (!transcriptText || transcriptText.length < 20) {
+    const err = new Error('字幕正文过短或为空，无法导入');
+    err.code = 'TRANSCRIPT_TOO_SHORT';
+    err.statusCode = 400;
+    throw err;
+  }
+  if (transcriptText.length > MAX_TRANSCRIPT_CHARS) {
+    const err = new Error('字幕内容超出上限，请分段导入');
+    err.code = 'FILE_TOO_LARGE';
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const safeTitle = String(title || '').trim().slice(0, 160) || '浏览器采集字幕';
+  const safeSourceUrl = sanitizeHttpSourceUrl(sourceUrl);
+  const safeSourceType = ALLOWED_TRANSCRIPT_SOURCES.has(String(sourceType || '').trim())
+    ? String(sourceType).trim()
+    : 'chrome_extension';
+  const safeDuration = Math.max(0, Math.round(Number(durationSec) || 0));
+
+  const row = createMediaAsset(db, {
+    userId,
+    sourceType: safeSourceType,
+    sourceUrl: safeSourceUrl,
+    title: safeTitle,
+    kind: 'transcript',
+    status: 'ready',
+    transcriptText,
+    mimeType: 'text/plain; charset=utf-8',
+    sizeBytes: Buffer.byteLength(transcriptText, 'utf8'),
+    durationSec: safeDuration,
+  });
+  return toPublicMediaAsset(row);
+}
+
 module.exports = {
   MAX_LOCAL_MEDIA_BYTES,
+  MAX_TRANSCRIPT_CHARS,
   classifyLocalMediaFile,
   parseSubtitleToPlainText,
+  parseYoutubeTimedText,
   mapFriendlyMediaError,
   tryExtractYoutubeCaptions,
   importLocalMediaAsset,
+  importTranscriptMediaAsset,
   downloadDirectUrlWithSsrf,
   acquireMediaFromUrl,
   dispatchAssetToProcessing,

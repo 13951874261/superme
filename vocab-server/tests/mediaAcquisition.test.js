@@ -16,6 +16,7 @@ const {
   classifyLocalMediaFile,
   mapFriendlyMediaError,
   importLocalMediaAsset,
+  importTranscriptMediaAsset,
   acquireMediaFromUrl,
   dispatchAssetToProcessing,
 } = require('../services/mediaAcquisitionService');
@@ -254,4 +255,71 @@ test('临时上传/分片/视频目录默认位于 private/ 且 /api/media/uploa
 
   assert.equal(vtSrc.includes('../public/temp_videos'), false);
   assert.match(vtSrc, /path\.join\(__dirname, '\.\.\/private\/temp_videos'\)/);
+});
+
+test('importTranscriptMediaAsset 支持纯文本/SRT/YouTube json3 入库、过滤非法 URL 并拦截过短正文', () => {
+  const db = openTestDb();
+  initMediaAssetsTable(db);
+
+  const plain = importTranscriptMediaAsset({
+    db,
+    userId: 'u1',
+    title: 'Keynote Talk',
+    text: 'Strategic clarity aligns teams around measurable business outcomes.',
+    sourceUrl: 'https://www.youtube.com/watch?v=bgvU_5rOyjI',
+    durationSec: 125.6,
+    format: 'txt',
+    sourceType: 'chrome_extension',
+  });
+  assert.equal(plain.kind, 'transcript');
+  assert.equal(plain.status, 'ready');
+  assert.equal(plain.sourceType, 'chrome_extension');
+  assert.equal(plain.sourceUrl, 'https://www.youtube.com/watch?v=bgvU_5rOyjI');
+  assert.equal(plain.durationSec, 126);
+
+  const srtAsset = importTranscriptMediaAsset({
+    db,
+    userId: 'u1',
+    title: 'SRT Clip',
+    text: '1\n00:00:01,000 --> 00:00:04,000\n<i>Execution discipline</i> turns strategy into daily habits.',
+    sourceUrl: 'javascript:alert(1)',
+    format: 'srt',
+    sourceType: 'invalid_source',
+  });
+  assert.equal(srtAsset.kind, 'transcript');
+  assert.equal(srtAsset.sourceUrl, '');
+  assert.equal(srtAsset.sourceType, 'chrome_extension');
+  assert.equal(srtAsset.transcriptPreview.includes('-->'), false);
+  assert.equal(srtAsset.transcriptPreview.includes('<i>'), false);
+  assert.equal(srtAsset.transcriptPreview.includes('Execution discipline'), true);
+
+  const json3Payload = JSON.stringify({
+    events: [
+      { segs: [{ utf8: 'First principles reasoning ' }, { utf8: 'strips away assumptions.' }] },
+      { segs: [{ utf8: 'Always verify ground truth directly.' }] },
+    ],
+  });
+  const ytAsset = importTranscriptMediaAsset({
+    db,
+    userId: 'u1',
+    title: 'YT JSON3',
+    text: json3Payload,
+    format: 'json3',
+    sourceType: 'youtube_caption',
+  });
+  assert.equal(ytAsset.sourceType, 'youtube_caption');
+  assert.equal(ytAsset.transcriptPreview.includes('First principles reasoning strips away assumptions.'), true);
+  assert.equal(ytAsset.transcriptPreview.includes('Always verify ground truth directly.'), true);
+
+  assert.throws(
+    () => importTranscriptMediaAsset({ db, userId: 'u1', title: 'Too Short', text: 'Too short text.' }),
+    (err) => err && err.code === 'TRANSCRIPT_TOO_SHORT' && err.statusCode === 400,
+  );
+});
+
+test('server.js 包含 /api/media/import-transcript 与 /api/materials/chrome-extension.zip 路由契约', () => {
+  const serverSrc = fs.readFileSync(path.join(__dirname, '../server.js'), 'utf8');
+  assert.match(serverSrc, /app\.post\('\/api\/media\/import-transcript'[\s\S]{0,1800}autoProcess === true[\s\S]{0,600}dispatchAssetToProcessing/);
+  assert.match(serverSrc, /const CHROME_EXTENSION_FILES = \[[\s\S]{0,300}'manifest\.json'[\s\S]{0,300}'popup\.js'/);
+  assert.match(serverSrc, /app\.get\('\/api\/materials\/chrome-extension\.zip'/);
 });

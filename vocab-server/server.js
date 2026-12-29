@@ -12348,6 +12348,39 @@ app.get('/api/materials/youtube-setup-kit.zip', (req, res) => {
   }
 });
 
+const CHROME_EXTENSION_FILES = [
+  'manifest.json',
+  'background.js',
+  'content-extract.js',
+  'popup.html',
+  'popup.css',
+  'popup.js',
+  'icon-16.png',
+  'icon-48.png',
+  'icon-128.png',
+  'README.txt',
+];
+
+app.get('/api/materials/chrome-extension.zip', (req, res) => {
+  const { execFileSync } = require('child_process');
+  const os = require('os');
+  const extDir = path.join(__dirname, 'chrome-extension');
+  const missing = CHROME_EXTENSION_FILES.filter((f) => !fs.existsSync(path.join(extDir, f)));
+  if (missing.length > 0) {
+    return res.status(500).json({ success: false, error: `插件包缺少文件: ${missing.join(', ')}` });
+  }
+  const tmpZip = path.join(os.tmpdir(), `super-agent-chrome-extension-${Date.now()}.zip`);
+  try {
+    execFileSync('zip', ['-j', tmpZip, ...CHROME_EXTENSION_FILES], { cwd: extDir });
+    res.download(tmpZip, 'SuperAgent-Chrome采集插件.zip', () => {
+      try { fs.unlinkSync(tmpZip); } catch (_) {}
+    });
+  } catch (error) {
+    console.error('[Chrome Extension Zip Error]:', error);
+    res.status(500).json({ success: false, error: '打包浏览器插件失败，请联系管理员' });
+  }
+});
+
 app.post('/api/materials/youtube-config', upload.single('cookies'), bindAuthenticatedUser, requireAdminUser, async (req, res) => {
   try {
     const {
@@ -12794,6 +12827,63 @@ app.post('/api/media/acquire', async (req, res) => {
     res.json({ success: true, taskId: task.id, asset: toPublicMediaAsset(asset) });
   } catch (error) {
     res.status(error.statusCode || 500).json({ success: false, error: error.message });
+  }
+});
+
+app.post('/api/media/import-transcript', async (req, res) => {
+  try {
+    const userId = req.auth?.userId;
+    if (!userId) return res.status(401).json({ success: false, error: '未登录' });
+    const {
+      title,
+      text,
+      sourceUrl = '',
+      durationSec = 0,
+      format = 'txt',
+      sourceType = 'chrome_extension',
+      autoProcess = false,
+      topic = '',
+      userCurrentProfile = '',
+    } = req.body || {};
+    const { importTranscriptMediaAsset, dispatchAssetToProcessing } = require('./services/mediaAcquisitionService');
+    const asset = importTranscriptMediaAsset({
+      db,
+      userId,
+      title,
+      text,
+      sourceUrl,
+      durationSec,
+      format,
+      sourceType,
+    });
+    if (autoProcess === true) {
+      const fullRow = getMediaAsset(db, asset.assetId, userId);
+      const taskQueue = require('./services/taskQueue');
+      const { startTranscribeTask } = require('./services/videoTranscriber');
+      const dispatched = await dispatchAssetToProcessing({
+        asset: fullRow,
+        userId,
+        topic: topic || asset.title,
+        userCurrentProfile,
+        taskQueue,
+        startTranscribeTaskImpl: startTranscribeTask,
+        processTranscriptImpl: runTranscriptExtractionToTask,
+      });
+      return res.json({
+        success: true,
+        asset,
+        taskId: dispatched.taskId,
+        status: dispatched.status,
+        mode: dispatched.mode,
+      });
+    }
+    return res.json({ success: true, asset });
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      errorCode: error.code || 'IMPORT_TRANSCRIPT_FAILED',
+      error: error.message,
+    });
   }
 });
 

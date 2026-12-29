@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   acquireMedia,
+  getChromeExtensionDownloadUrl,
   isSupportedLocalMediaFile,
   processMediaAsset,
   uploadLocalMedia,
@@ -83,4 +84,8 @@ test('uploadLocalMedia 小文件直传，大文件自动分片合并', async () 
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('getChromeExtensionDownloadUrl 返回后端插件包下载地址', () => {
+  assert.equal(getChromeExtensionDownloadUrl().endsWith('/api/materials/chrome-extension.zip'), true);
 });

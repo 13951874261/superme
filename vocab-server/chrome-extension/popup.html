@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Super-Agent 视频采集助手</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="card">
+    <header class="header">
+      <div class="brand">
+        <img src="icon-48.png" alt="Super-Agent" class="logo" />
+        <div>
+          <div class="brand-title">Super-Agent</div>
+          <div class="brand-sub">视频一键采集助手</div>
+        </div>
+      </div>
+      <div id="sessionBadge" class="badge badge-loading">检查登录…</div>
+    </header>
+
+    <section id="authSection" class="panel panel-warn hidden">
+      <div class="panel-text">请先在本机 Chrome 登录 Super-Agent（一次登录 30 天有效，免配置 Cookie）。</div>
+      <div class="btn-row">
+        <button id="openLoginBtn" class="btn btn-primary" type="button">前往登录</button>
+        <button id="refreshSessionBtn" class="btn btn-ghost" type="button">刷新状态</button>
+      </div>
+    </section>
+
+    <section id="pageSection" class="panel">
+      <div class="meta-row">
+        <span id="platformTag" class="tag">检测页面中…</span>
+        <span id="durationText" class="muted"></span>
+      </div>
+      <div id="videoTitle" class="video-title">正在读取当前视频信息…</div>
+
+      <div id="trackWrap" class="field hidden">
+        <label for="trackSelect" class="label">字幕轨道（已优先英文）</label>
+        <select id="trackSelect" class="select"></select>
+      </div>
+
+      <div id="hintText" class="hint hidden"></div>
+    </section>
+
+    <div class="actions">
+      <button id="primaryActionBtn" class="btn btn-primary btn-block" type="button" disabled>
+        检测中…
+      </button>
+      <button id="openAppBtn" class="btn btn-ghost btn-block hidden" type="button">
+        打开 Super-Agent 查看进度
+      </button>
+    </div>
+
+    <div id="feedback" class="feedback hidden" role="status"></div>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>
