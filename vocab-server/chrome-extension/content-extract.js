@@ -155,6 +155,7 @@
           isAuto,
           baseUrl,
           source,
+          videoId: String(t.videoId || ''),
         };
       })
       .filter(Boolean);
@@ -252,7 +253,7 @@
       && player.captions.playerCaptionsTracklistRenderer
       && player.captions.playerCaptionsTracklistRenderer.captionTracks) || [];
     const tracks = rankCaptionTracks(
-      rawTracks.map((t) => ({ ...t, source: 'youtube_caption' })),
+      rawTracks.map((t) => ({ ...t, source: 'youtube_caption', videoId: expectedId })),
     );
     const title = String(
       (player && player.videoDetails && player.videoDetails.title)
@@ -354,8 +355,277 @@
     };
   }
 
+  function findTranscriptParams(root) {
+    if (!root || typeof root !== 'object') return '';
+    const stack = [root];
+    const seen = new WeakSet();
+    let visited = 0;
+    const MAX_NODES = 20000;
+    while (stack.length > 0 && visited < MAX_NODES) {
+      const node = stack.pop();
+      if (!node || typeof node !== 'object') continue;
+      if (seen.has(node)) continue;
+      seen.add(node);
+      visited += 1;
+
+      if (
+        node.getTranscriptEndpoint
+        && typeof node.getTranscriptEndpoint === 'object'
+        && typeof node.getTranscriptEndpoint.params === 'string'
+        && node.getTranscriptEndpoint.params.trim()
+      ) {
+        return node.getTranscriptEndpoint.params.trim();
+      }
+
+      if (Array.isArray(node)) {
+        for (let i = node.length - 1; i >= 0; i -= 1) {
+          const item = node[i];
+          if (item && typeof item === 'object') stack.push(item);
+        }
+      } else {
+        const keys = Object.keys(node);
+        for (let i = keys.length - 1; i >= 0; i -= 1) {
+          const val = node[keys[i]];
+          if (val && typeof val === 'object') stack.push(val);
+        }
+      }
+    }
+    return '';
+  }
+
+  function extractSnippetText(snippet) {
+    if (!snippet) return '';
+    if (typeof snippet === 'string') return snippet;
+    if (typeof snippet.simpleText === 'string') return snippet.simpleText;
+    if (typeof snippet.content === 'string') return snippet.content;
+    if (Array.isArray(snippet.runs)) {
+      return snippet.runs.map((r) => String((r && r.text) || '')).join('');
+    }
+    return '';
+  }
+
+  function parseYoutubeTranscriptResponse(raw) {
+    let data = raw;
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (!trimmed) return '';
+      try {
+        data = JSON.parse(trimmed);
+      } catch {
+        return '';
+      }
+    }
+    if (!data || typeof data !== 'object') return '';
+
+    const lines = [];
+    const stack = [data];
+    const seen = new WeakSet();
+    let visited = 0;
+    const MAX_NODES = 50000;
+    while (stack.length > 0 && visited < MAX_NODES) {
+      const node = stack.pop();
+      if (!node || typeof node !== 'object') continue;
+      if (seen.has(node)) continue;
+      seen.add(node);
+      visited += 1;
+
+      if (node.transcriptSegmentRenderer && typeof node.transcriptSegmentRenderer === 'object') {
+        const t = extractSnippetText(node.transcriptSegmentRenderer.snippet);
+        if (t) lines.push(decodeHtmlEntities(t));
+        continue;
+      }
+      if (node.transcriptSegmentViewModel && typeof node.transcriptSegmentViewModel === 'object') {
+        const vm = node.transcriptSegmentViewModel;
+        const t = extractSnippetText(vm.snippet) || extractSnippetText(vm.text);
+        if (t) lines.push(decodeHtmlEntities(t));
+        continue;
+      }
+
+      if (Array.isArray(node)) {
+        for (let i = node.length - 1; i >= 0; i -= 1) {
+          const item = node[i];
+          if (item && typeof item === 'object') stack.push(item);
+        }
+      } else {
+        const keys = Object.keys(node);
+        for (let i = keys.length - 1; i >= 0; i -= 1) {
+          const val = node[keys[i]];
+          if (val && typeof val === 'object') stack.push(val);
+        }
+      }
+    }
+    return dedupeConsecutiveLines(lines);
+  }
+
+  async function resolveYoutubeInitialData(videoId) {
+    try {
+      const flexy = document.querySelector('ytd-watch-flexy');
+      const flexyData = (flexy && (flexy.data || (flexy.__data && flexy.__data.data))) || null;
+      if (flexyData) {
+        const flexyVid = flexyData.currentVideoEndpoint
+          && flexyData.currentVideoEndpoint.watchEndpoint
+          && flexyData.currentVideoEndpoint.watchEndpoint.videoId;
+        if (!videoId || !flexyVid || flexyVid === videoId) {
+          if (findTranscriptParams(flexyData)) return flexyData;
+        }
+      }
+    } catch {
+      // ignore watch-flexy read errors
+    }
+
+    try {
+      const init = window.ytInitialData;
+      if (init) {
+        const initVid = init.currentVideoEndpoint
+          && init.currentVideoEndpoint.watchEndpoint
+          && init.currentVideoEndpoint.watchEndpoint.videoId;
+        if (!videoId || !initVid || initVid === videoId) {
+          if (findTranscriptParams(init)) return init;
+        }
+      }
+    } catch {
+      // ignore global read errors
+    }
+
+    try {
+      const res = await fetch(location.href, { credentials: 'include' });
+      if (res.ok) {
+        const html = await res.text();
+        const parsed = extractBalancedJsonObject(html, 'var ytInitialData =')
+          || extractBalancedJsonObject(html, 'ytInitialData =');
+        if (parsed) return parsed;
+      }
+    } catch {
+      // ignore html fetch errors
+    }
+    return null;
+  }
+
+  async function fetchYoutubeViaInnertube(videoId) {
+    const initialData = await resolveYoutubeInitialData(videoId);
+    const params = findTranscriptParams(initialData);
+    if (!params) return '';
+
+    const ytcfg = window.ytcfg;
+    const context = (ytcfg && typeof ytcfg.get === 'function' && ytcfg.get('INNERTUBE_CONTEXT'))
+      || { client: { clientName: 'WEB', clientVersion: '2.20250101.00.00' } };
+    const apiKey = (ytcfg && typeof ytcfg.get === 'function' && ytcfg.get('INNERTUBE_API_KEY')) || '';
+    const clientName = (ytcfg && typeof ytcfg.get === 'function' && ytcfg.get('INNERTUBE_CONTEXT_CLIENT_NAME')) || 1;
+    const clientVersion = (ytcfg && typeof ytcfg.get === 'function' && ytcfg.get('INNERTUBE_CONTEXT_CLIENT_VERSION'))
+      || (context.client && context.client.clientVersion)
+      || '2.20250101.00.00';
+
+    const endpoint = apiKey
+      ? `https://www.youtube.com/youtubei/v1/get_transcript?prettyPrint=false&key=${encodeURIComponent(apiKey)}`
+      : 'https://www.youtube.com/youtubei/v1/get_transcript?prettyPrint=false';
+
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Youtube-Client-Name': String(clientName),
+          'X-Youtube-Client-Version': String(clientVersion),
+        },
+        body: JSON.stringify({ context, params }),
+      });
+      if (!res.ok) return '';
+      return parseYoutubeTranscriptResponse(await res.text());
+    } catch {
+      return '';
+    }
+  }
+
+  function findSignedTimedTextUrls(videoId, languageCode) {
+    if (typeof performance === 'undefined' || typeof performance.getEntriesByType !== 'function') {
+      return [];
+    }
+    const entries = performance.getEntriesByType('resource') || [];
+    const seen = new Set();
+    const out = [];
+    const targetLang = String(languageCode || '').toLowerCase();
+
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const name = String((entries[i] && entries[i].name) || '');
+      if (!name || !name.includes('/api/timedtext') || seen.has(name)) continue;
+      if (videoId && !name.includes(`v=${encodeURIComponent(videoId)}`) && !name.includes(`v=${videoId}`)) {
+        continue;
+      }
+      seen.add(name);
+      out.push(name);
+    }
+
+    function urlScore(u) {
+      const hasPot = /[?&]pot=[^&]+/.test(u);
+      const langMatch = targetLang && new RegExp(`[?&]lang=${targetLang.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:&|$)`, 'i').test(u);
+      if (hasPot && langMatch) return 0;
+      if (hasPot) return 1;
+      if (langMatch) return 2;
+      return 3;
+    }
+
+    return out.sort((a, b) => urlScore(a) - urlScore(b));
+  }
+
+  async function fetchTimedTextUrl(rawUrl) {
+    const url = normalizeTrackUrl(rawUrl);
+    if (!url) return '';
+    const sep = url.includes('?') ? '&' : '?';
+    const json3Url = url.includes('fmt=') ? url : `${url}${sep}fmt=json3`;
+    try {
+      const r1 = await fetch(json3Url, { credentials: 'include' });
+      if (r1.ok) {
+        const parsed = parseYoutubeTimedText(await r1.text());
+        if (parsed) return parsed;
+      }
+    } catch {
+      // fallback to raw url
+    }
+    try {
+      const r2 = await fetch(url, { credentials: 'include' });
+      if (r2.ok) {
+        const parsed = parseYoutubeTimedText(await r2.text());
+        if (parsed) return parsed;
+      }
+    } catch {
+      // ignore fetch error
+    }
+    return '';
+  }
+
+  async function fetchYoutubeViaPlayerCaptions(track, videoId) {
+    const moviePlayer = document.querySelector('#movie_player');
+    if (!moviePlayer) return '';
+    const before = new Set(findSignedTimedTextUrls(videoId, track.languageCode));
+    try {
+      if (typeof moviePlayer.loadModule === 'function') {
+        moviePlayer.loadModule('captions');
+      }
+      if (typeof moviePlayer.setOption === 'function') {
+        moviePlayer.setOption('captions', 'track', { languageCode: track.languageCode || 'en' });
+      }
+    } catch {
+      return '';
+    }
+
+    const deadline = Date.now() + 1600;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 200));
+      const candidates = findSignedTimedTextUrls(videoId, track.languageCode);
+      const fresh = candidates.filter((u) => !before.has(u) && /[?&]pot=[^&]+/.test(u));
+      for (const candidate of fresh) {
+        const text = await fetchTimedTextUrl(candidate);
+        if (text && text.length >= 20) return text;
+      }
+    }
+    return '';
+  }
+
   function readYoutubeTranscriptDom() {
-    const segs = Array.from(document.querySelectorAll('ytd-transcript-segment-renderer .segment-text, yt-formatted-string.segment-text'));
+    const segs = Array.from(document.querySelectorAll(
+      'ytd-transcript-segment-renderer .segment-text, yt-formatted-string.segment-text, transcript-segment-view-model .yt-core-attributed-string',
+    ));
     if (segs.length === 0) return '';
     return dedupeConsecutiveLines(segs.map((el) => el.textContent || ''));
   }
@@ -370,35 +640,37 @@
       return parseBilibiliSubtitleJson(raw);
     }
 
-    const sep = url.includes('?') ? '&' : '?';
-    const json3Url = url.includes('fmt=') ? url : `${url}${sep}fmt=json3`;
-    try {
-      const r1 = await fetch(json3Url, { credentials: 'include' });
-      if (r1.ok) {
-        const parsed = parseYoutubeTimedText(await r1.text());
-        if (parsed) return parsed;
-      }
-    } catch {
-      // fallback to raw xml
+    const videoId = track.videoId || detectVideoPlatform(location.href).videoId || '';
+
+    // 1. 优先复用播放器已发出的带 pot= 签名 /api/timedtext URL
+    const cachedSigned = findSignedTimedTextUrls(videoId, track.languageCode).filter((u) => /[?&]pot=[^&]+/.test(u));
+    for (const signedUrl of cachedSigned) {
+      const text = await fetchTimedTextUrl(signedUrl);
+      if (text && text.length >= 20) return text;
     }
 
-    try {
-      const r2 = await fetch(url, { credentials: 'include' });
-      if (r2.ok) {
-        const parsed = parseYoutubeTimedText(await r2.text());
-        if (parsed) return parsed;
-      }
-    } catch {
-      // fallback to transcript DOM
-    }
+    // 2. YouTube 原生 Innertube get_transcript（免 pot、无需展开右侧面板）
+    const innertubeText = await fetchYoutubeViaInnertube(videoId);
+    if (innertubeText && innertubeText.length >= 20) return innertubeText;
 
+    // 3. 触发播放器 captions 模块以捕获带 pot= 签名的 /api/timedtext 请求
+    const playerText = await fetchYoutubeViaPlayerCaptions(track, videoId);
+    if (playerText && playerText.length >= 20) return playerText;
+
+    // 4. 退回原始 baseUrl（json3 -> xml）
+    const directText = await fetchTimedTextUrl(url);
+    if (directText && directText.length >= 20) return directText;
+
+    // 5. 页面已展开的转录面板 DOM 兜底
     return readYoutubeTranscriptDom();
   }
 
   const api = {
     decodeHtmlEntities,
     extractBalancedJsonObject,
+    findTranscriptParams,
     parseYoutubeTimedText,
+    parseYoutubeTranscriptResponse,
     parseBilibiliSubtitleJson,
     rankCaptionTracks,
     detectVideoPlatform,

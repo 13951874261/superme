@@ -115,3 +115,77 @@ test('extractBalancedJsonObject、detectVideoPlatform 与 buildImportPayload 行
   assert.equal(payload.title, 'My Talk');
   assert.equal(payload.durationSec, 91);
 });
+
+test('findTranscriptParams 与 parseYoutubeTranscriptResponse 支持嵌套结构、循环引用与新旧模型', () => {
+  const initialData = {
+    engagementPanels: [
+      {
+        engagementPanelSectionListRenderer: {
+          content: {
+            continuationItemRenderer: {
+              continuationEndpoint: {
+                getTranscriptEndpoint: {
+                  params: 'CgtiZ3ZVXzVyT3lqSRIOQ2dBU0FtVnVHZ0ElM0QlM0Q%3D',
+                },
+              },
+            },
+          },
+        },
+      },
+    ],
+  };
+  initialData.self = initialData;
+  assert.equal(
+    ext.findTranscriptParams(initialData),
+    'CgtiZ3ZVXzVyT3lqSRIOQ2dBU0FtVnVHZ0ElM0QlM0Q%3D',
+  );
+  assert.equal(ext.findTranscriptParams({ empty: true }), '');
+  assert.equal(ext.findTranscriptParams(null), '');
+
+  const transcriptResp = {
+    actions: [
+      {
+        updateEngagementPanelAction: {
+          content: {
+            transcriptRenderer: {
+              content: {
+                transcriptSearchPanelRenderer: {
+                  body: {
+                    transcriptSegmentListRenderer: {
+                      initialSegments: [
+                        {
+                          transcriptSegmentRenderer: {
+                            snippet: { runs: [{ text: 'Good evening, ' }, { text: 'welcome &amp; thank you.' }] },
+                          },
+                        },
+                        {
+                          transcriptSegmentRenderer: {
+                            snippet: { simpleText: 'Good evening, welcome & thank you.' },
+                          },
+                        },
+                        {
+                          transcriptSegmentViewModel: {
+                            snippet: { content: 'Breaking news from Washington.' },
+                          },
+                        },
+                      ],
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    ],
+  };
+  assert.equal(
+    ext.parseYoutubeTranscriptResponse(transcriptResp),
+    'Good evening, welcome & thank you.\nBreaking news from Washington.',
+  );
+
+  const ranked = ext.rankCaptionTracks([
+    { languageCode: 'en', name: { simpleText: 'English' }, baseUrl: 'https://example.com/en', videoId: 'abc123' },
+  ]);
+  assert.equal(ranked[0].videoId, 'abc123');
+});
