@@ -7613,39 +7613,76 @@ app.post('/api/material/process-and-extract', async (req, res) => {
         user: userId || 'system',
         errorPrefix: '提纯工作流失败',
       });
-      const rawExtracted = outputs.extracted_words || outputs.vocabulary || outputs.terms || outputs.new_words || outputs.result || outputs.text || '';
+      const rawExtracted = outputs.extracted_words
+        ?? outputs.vocabulary
+        ?? outputs.terms
+        ?? outputs.new_words
+        ?? outputs.words
+        ?? outputs.answer
+        ?? outputs.output
+        ?? outputs.result
+        ?? outputs.text
+        ?? '';
 
       let extractedItems = [];
-      if (Array.isArray(rawExtracted)) {
-        extractedItems = rawExtracted;
-      } else if (typeof rawExtracted === 'string') {
-        // 尝试将字符串结果解析为 JSON 格式
-        let cleanJson = rawExtracted.trim();
-        if (cleanJson.startsWith('\`\`\`json')) cleanJson = cleanJson.substring(7);
-        else if (cleanJson.startsWith('\`\`\`')) cleanJson = cleanJson.substring(3);
-        if (cleanJson.endsWith('\`\`\`')) cleanJson = cleanJson.substring(0, cleanJson.length - 3);
-        cleanJson = cleanJson.trim();
-        try {
-          const parsed = JSON.parse(cleanJson);
-          if (parsed.words && Array.isArray(parsed.words)) extractedItems.push(...parsed.words);
-          if (parsed.phrases && Array.isArray(parsed.phrases)) extractedItems.push(...parsed.phrases);
-          if (parsed.sentences && Array.isArray(parsed.sentences)) {
-            extractedItems.push(...parsed.sentences.map(s => {
-              if (typeof s === 'string') return { word: s, is_sentence: true };
-              if (typeof s === 'object' && s !== null) {
-                if (s.sentence && !s.word) s.word = s.sentence;
-                return { ...s, is_sentence: true };
-              }
-              return s;
-            }));
+      if (Array.isArray(outputs.words)) extractedItems.push(...outputs.words);
+      if (Array.isArray(outputs.phrases)) {
+        extractedItems.push(...outputs.phrases.map((p) => (typeof p === 'object' && p !== null ? { ...p, is_phrase: true } : { word: p, is_phrase: true })));
+      }
+      if (Array.isArray(outputs.sentences)) {
+        extractedItems.push(...outputs.sentences.map((s) => {
+          if (typeof s === 'string') return { word: s, is_sentence: true };
+          if (typeof s === 'object' && s !== null) {
+            return { ...s, word: s.word || s.sentence || s.text || '', is_sentence: true };
           }
-          if (Array.isArray(parsed.vocabulary)) extractedItems.push(...parsed.vocabulary);
-          if (Array.isArray(parsed.terms)) extractedItems.push(...parsed.terms);
-          if (Array.isArray(parsed.new_words)) extractedItems.push(...parsed.new_words);
-          if (Array.isArray(parsed)) extractedItems = parsed;
-        } catch (e) {
-          // 解析失败时按逗号/换行粗分
-          extractedItems = rawExtracted.split(/[,，、\n]+/).map(s => s.trim()).filter(s => s.length > 0 && s.length < 500);
+          return s;
+        }));
+      }
+
+      if (extractedItems.length === 0 && Array.isArray(rawExtracted)) {
+        extractedItems = rawExtracted;
+      } else if (extractedItems.length === 0 && typeof rawExtracted === 'string' && rawExtracted.trim()) {
+        // 先剥离 <think> 思考链，再复用 parseVocabFromRaw 兼容围栏/表格/带说明 JSON
+        const cleanedRaw = stripThinkTags(rawExtracted);
+        const parsedMulti = dailyListenPreGenerateService.parseVocabFromRaw(cleanedRaw);
+        if (parsedMulti.vocab.length > 0 || parsedMulti.phrases.length > 0 || parsedMulti.sentences.length > 0) {
+          extractedItems.push(...parsedMulti.vocab);
+          extractedItems.push(...parsedMulti.phrases.map((p) => (typeof p === 'object' && p !== null ? { ...p, is_phrase: true } : { word: p, is_phrase: true })));
+          extractedItems.push(...parsedMulti.sentences.map((s) => {
+            if (typeof s === 'string') return { word: s, is_sentence: true };
+            if (typeof s === 'object' && s !== null) {
+              return { ...s, word: s.word || s.sentence || s.text || '', is_sentence: true };
+            }
+            return s;
+          }));
+        } else {
+          let cleanJson = cleanedRaw.trim();
+          if (cleanJson.startsWith('```json')) cleanJson = cleanJson.substring(7);
+          else if (cleanJson.startsWith('```')) cleanJson = cleanJson.substring(3);
+          if (cleanJson.endsWith('```')) cleanJson = cleanJson.substring(0, cleanJson.length - 3);
+          cleanJson = cleanJson.trim();
+          try {
+            const parsed = JSON.parse(cleanJson);
+            if (parsed.words && Array.isArray(parsed.words)) extractedItems.push(...parsed.words);
+            if (parsed.phrases && Array.isArray(parsed.phrases)) extractedItems.push(...parsed.phrases);
+            if (parsed.sentences && Array.isArray(parsed.sentences)) {
+              extractedItems.push(...parsed.sentences.map(s => {
+                if (typeof s === 'string') return { word: s, is_sentence: true };
+                if (typeof s === 'object' && s !== null) {
+                  if (s.sentence && !s.word) s.word = s.sentence;
+                  return { ...s, is_sentence: true };
+                }
+                return s;
+              }));
+            }
+            if (Array.isArray(parsed.vocabulary)) extractedItems.push(...parsed.vocabulary);
+            if (Array.isArray(parsed.terms)) extractedItems.push(...parsed.terms);
+            if (Array.isArray(parsed.new_words)) extractedItems.push(...parsed.new_words);
+            if (Array.isArray(parsed)) extractedItems = parsed;
+          } catch (e) {
+            // 解析失败时按逗号/换行粗分（跳过过长整段说明）
+            extractedItems = cleanJson.split(/[,，、\n]+/).map(s => s.trim()).filter(s => s.length > 0 && s.length < 500);
+          }
         }
       }
 
@@ -7679,6 +7716,43 @@ app.post('/api/material/process-and-extract', async (req, res) => {
           phrasesToReturn.push(isObject ? item : cleanStr);
         } else {
           wordsToReturn.push(isObject ? item : cleanStr);
+        }
+      }
+
+      // 当 Dify 提纯为空且材料正文非空时，自动启用本地 LLM 兜底提纯（与长文/视频转写一致）
+      if (wordsToReturn.length === 0 && phrasesToReturn.length === 0 && sentencesToReturn.length === 0 && String(articleText || '').trim()) {
+        console.warn(`[Material Process - ${task.id}] Dify returned empty vocab, falling back to local LLM...`);
+        taskQueue.updateTask(task.id, {
+          logs: ['[进度] Dify 提纯未抽出词句，启用本地 LLM 兜底提取…'],
+        });
+        try {
+          const fallbackRes = await extractVocabFallback(articleText, 'B2', 'reading', '5', topic);
+          const fbVocab = Array.isArray(fallbackRes?.vocab) ? fallbackRes.vocab : [];
+          const fbPhrases = Array.isArray(fallbackRes?.phrases) ? fallbackRes.phrases : [];
+          const fbSentences = Array.isArray(fallbackRes?.sentences) ? fallbackRes.sentences : [];
+          if (fbVocab.length > 0 || fbPhrases.length > 0 || fbSentences.length > 0) {
+            wordsToReturn = fbVocab;
+            phrasesToReturn = fbPhrases;
+            sentencesToReturn = fbSentences.map((s) => {
+              if (typeof s === 'string') return { word: s, is_sentence: true };
+              if (typeof s === 'object' && s !== null) {
+                return { ...s, word: s.word || s.sentence || s.text || '', is_sentence: true };
+              }
+              return s;
+            });
+            taskQueue.updateTask(task.id, {
+              logs: [`[进度] 本地 LLM 兜底提纯成功：单词 ${wordsToReturn.length} / 短语 ${phrasesToReturn.length} / 句型 ${sentencesToReturn.length}`],
+            });
+          } else {
+            taskQueue.updateTask(task.id, {
+              logs: ['[进度] 本地 LLM 兜底未返回词句'],
+            });
+          }
+        } catch (fbErr) {
+          console.error(`[Material Process - ${task.id}] Fallback vocab extraction failed:`, fbErr.message);
+          taskQueue.updateTask(task.id, {
+            logs: [`[警告] 本地 LLM 兜底提取失败：${fbErr.message}`],
+          });
         }
       }
 

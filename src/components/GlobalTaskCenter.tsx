@@ -15,6 +15,7 @@ import {
 import { showAnchoredConfirm } from './overlays/AnchoredOverlayHost';
 import { getBookJob, type BookJob } from '../services/bookUploadAPI';
 import { describeBookJob, shouldPollBookJob } from '../utils/bookJobPresentation';
+import { learnSet } from '../utils/learnLocal';
 
 type FeedItem =
   | { kind: 'cron'; sortAt: number; run: DailyCronRunSummary }
@@ -518,8 +519,38 @@ export default function GlobalTaskCenter() {
     }));
   };
 
-  const handleViewMaterial = () => {
-    window.dispatchEvent(new CustomEvent('open-uploaded-material'));
+  const handleViewMaterial = (task: TaskItem) => {
+    const isMaterialTask = task.type === 'material' || task.type === 'video' || task.type === 'url';
+    const targetTab: 'longform' | 'material' = isMaterialTask ? 'material' : 'longform';
+    if (task.result) {
+      const result = task.result;
+      const taskName = task.name || '未命名材料';
+      if (targetTab === 'longform') {
+        const article = result.article || result.content || '';
+        if (article || result.words || result.phrases || result.sentences) {
+          learnSet('super_agent_last_generated_article', article);
+          learnSet('super_agent_last_generated_words', JSON.stringify(result.words || []));
+          learnSet('super_agent_last_generated_phrases', JSON.stringify(result.phrases || []));
+          learnSet('super_agent_last_generated_sentences', JSON.stringify(result.sentences || []));
+          learnSet('super_agent_intel_source', taskName || '每日系统生成');
+          window.dispatchEvent(new CustomEvent('intel-data-refreshed'));
+        }
+      } else {
+        const article = result.article || result.transcript || result.content || '';
+        if (article || result.words || result.phrases || result.sentences) {
+          learnSet('super_agent_material_article', article);
+          learnSet('super_agent_material_words', JSON.stringify(result.words || []));
+          learnSet('super_agent_material_phrases', JSON.stringify(result.phrases || []));
+          learnSet('super_agent_material_sentences', JSON.stringify(result.sentences || []));
+          learnSet('super_agent_material_source', `材料整理: ${taskName}`);
+          window.dispatchEvent(new CustomEvent('material-data-refreshed'));
+        }
+      }
+    }
+    try {
+      sessionStorage.setItem('super_agent_open_briefing_tab', targetTab);
+    } catch {}
+    window.dispatchEvent(new CustomEvent('open-uploaded-material', { detail: { tab: targetTab } }));
     setIsOpen(false);
   };
 
@@ -530,7 +561,8 @@ export default function GlobalTaskCenter() {
     const mime = isFileExport
       ? (task.result.mimeType || 'text/csv;charset=utf-8;')
       : 'text/markdown';
-    const filename = task.result.name || (isFileExport ? 'export-download' : 'download.md');
+    const safeName = String(task.name || '').replace(/[\\/:*?"<>|｜\s]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 60);
+    const filename = task.result.name || (isFileExport ? 'export-download' : `${safeName || 'download'}.md`);
     let blob: Blob;
     if (task.result.encoding === 'base64' && task.result.content) {
       const binary = atob(task.result.content);
@@ -538,7 +570,8 @@ export default function GlobalTaskCenter() {
       for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
       blob = new Blob([bytes], { type: mime });
     } else {
-      blob = new Blob([task.result.content || ''], { type: mime });
+      const textBody = task.result.content || task.result.article || task.result.transcript || '';
+      blob = new Blob([textBody], { type: mime });
     }
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -836,7 +869,7 @@ export default function GlobalTaskCenter() {
                   {task.status === 'completed' && task.result && task.type !== 'game_theory' && task.type !== 'listen_backfill' && task.type !== 'vocab_export' && task.type !== 'tactics_export' && task.type !== 'vault_export' && task.type !== 'insight_listen' && task.type !== 'speak' && task.type !== 'tactics_ingest' && (
                     <div className="flex gap-2 mb-3">
                       <button
-                        onClick={() => handleViewMaterial()}
+                        onClick={() => handleViewMaterial(task)}
                         className="flex-1 flex items-center justify-center gap-1 py-1.5 bg-[#FF5722] hover:bg-[#E64A19] text-white rounded-lg text-[10px] font-bold tracking-wider uppercase transition-colors cursor-pointer"
                       >
                         <Import className="w-3 h-3" />

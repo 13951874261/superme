@@ -101,3 +101,17 @@ test('P3-7: src 目录下零 framer-motion 引用，已统一收敛到 motion/re
   }
   assert.deepEqual(hits, [], `以下文件仍引用 framer-motion: ${hits.join(', ')}`);
 });
+
+test('Bug1: GlobalTaskCenter 查看材料按任务类型分流 Tab 且下载兼容 article/transcript', () => {
+  const gtc = read('src/components/GlobalTaskCenter.tsx');
+  assert.match(gtc, /const handleViewMaterial = \(task: TaskItem\)/);
+  assert.match(gtc, /const targetTab: 'longform' \| 'material' = isMaterialTask \? 'material' : 'longform'/);
+  assert.match(gtc, /super_agent_open_briefing_tab/);
+  assert.match(gtc, /new CustomEvent\('open-uploaded-material', \{ detail: \{ tab: targetTab \} \}\)/);
+  assert.match(gtc, /task\.result\.content \|\| task\.result\.article \|\| task\.result\.transcript/);
+
+  const dash = read('src/components/modules/english/tabs/DashboardTab.tsx');
+  assert.match(dash, /detail\?\.tab/);
+  assert.match(dash, /sessionStorage\.getItem\('super_agent_open_briefing_tab'\)/);
+  assert.match(dash, /setBriefingTab\('longform'\)/);
+});

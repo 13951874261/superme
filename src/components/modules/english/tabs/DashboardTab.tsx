@@ -255,28 +255,22 @@ export default function DashboardTab() {
     return () => window.removeEventListener('intel-data-refreshed', handleIntelRefresh);
   }, []);
 
+  const refreshMaterialData = useCallback(() => {
+    setMaterialArticle(learnGet('super_agent_material_article') || '');
+    setMaterialWords(readStoredArray('super_agent_material_words'));
+    setMaterialPhrases(readStoredArray('super_agent_material_phrases'));
+    setMaterialSentences(readStoredArray('super_agent_material_sentences'));
+    setMaterialSource(learnGet('super_agent_material_source') || '上传材料');
+  }, []);
+
   useEffect(() => {
     const applyMaterial = () => {
-      setMaterialArticle(learnGet('super_agent_material_article') || '');
-      setMaterialWords(readStoredArray('super_agent_material_words'));
-      setMaterialPhrases(readStoredArray('super_agent_material_phrases'));
-      setMaterialSentences(readStoredArray('super_agent_material_sentences'));
-      setMaterialSource(learnGet('super_agent_material_source') || '上传材料');
+      refreshMaterialData();
       setBriefingTab('material');
     };
     window.addEventListener('material-data-refreshed', applyMaterial);
     return () => window.removeEventListener('material-data-refreshed', applyMaterial);
-  }, []);
-
-  useEffect(() => {
-    const openMaterial = () => {
-      setBriefingTab('material');
-      const preferReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-      window.scrollTo({ top: 280, behavior: preferReducedMotion ? 'auto' : 'smooth' });
-    };
-    window.addEventListener('open-uploaded-material', openMaterial);
-    return () => window.removeEventListener('open-uploaded-material', openMaterial);
-  }, []);
+  }, [refreshMaterialData]);
 
   const refreshIntelData = useCallback(() => {
     setGeneratedArticle(learnGet('super_agent_last_generated_article') || '');
@@ -285,6 +279,41 @@ export default function DashboardTab() {
     setExtractedSentences(JSON.parse(learnGet('super_agent_last_generated_sentences') || '[]'));
     setIntelSource(learnGet('super_agent_intel_source') || '每日系统生成');
   }, []);
+
+  useEffect(() => {
+    const openTarget = (rawTab?: string | null, shouldScroll = true) => {
+      const target = rawTab === 'longform' ? 'longform' : 'material';
+      if (target === 'longform') {
+        refreshIntelData();
+        setBriefingTab('longform');
+      } else {
+        refreshMaterialData();
+        setBriefingTab('material');
+      }
+      if (shouldScroll) {
+        const preferReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        window.scrollTo({ top: 280, behavior: preferReducedMotion ? 'auto' : 'smooth' });
+      }
+    };
+    try {
+      const pending = sessionStorage.getItem('super_agent_open_briefing_tab');
+      if (pending === 'longform' || pending === 'material') {
+        sessionStorage.removeItem('super_agent_open_briefing_tab');
+        openTarget(pending, true);
+      }
+    } catch {}
+    const openMaterial = (e: Event) => {
+      const detailTab = (e as CustomEvent<{ tab?: 'longform' | 'material' }>)?.detail?.tab;
+      let storedTab: string | null = null;
+      try {
+        storedTab = sessionStorage.getItem('super_agent_open_briefing_tab');
+        sessionStorage.removeItem('super_agent_open_briefing_tab');
+      } catch {}
+      openTarget(detailTab || storedTab || 'material', true);
+    };
+    window.addEventListener('open-uploaded-material', openMaterial);
+    return () => window.removeEventListener('open-uploaded-material', openMaterial);
+  }, [refreshIntelData, refreshMaterialData]);
 
   // 监听 extraction-success 事件，触发提纯完成后的即时 UI 更新（toast + 音效）
   useEffect(() => {

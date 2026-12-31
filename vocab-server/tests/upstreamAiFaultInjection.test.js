@@ -187,3 +187,13 @@ test('用例8: mapGenreToDify 映射扩展体裁枚举且 server.js 两处长文
   assert.match(serverSrc, /genre:\s*mapGenreToDify\(genre\)/);
   assert.match(serverSrc, /genre:\s*genre\s*\|\|\s*'meeting'/);
 });
+
+test('用例9: /api/material/process-and-extract 具备 think 剥离、parseVocabFromRaw 解析与本地 LLM 兜底', () => {
+  const serverSrc = fs.readFileSync(path.join(__dirname, '../server.js'), 'utf8');
+  const start = serverSrc.indexOf("app.post('/api/material/process-and-extract'");
+  assert.ok(start >= 0, '必须存在 /api/material/process-and-extract 路由');
+  const block = serverSrc.slice(start, start + 18000);
+  assert.match(block, /stripThinkTags\(rawExtracted\)/);
+  assert.match(block, /dailyListenPreGenerateService\.parseVocabFromRaw\(cleanedRaw\)/);
+  assert.match(block, /extractVocabFallback\(articleText,\s*'B2',\s*'reading',\s*'5',\s*topic\)/);
+});
