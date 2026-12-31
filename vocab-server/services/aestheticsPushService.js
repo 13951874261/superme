@@ -408,6 +408,18 @@ function pickFallback(recentKeys) {
   return bestItem;
 }
 
+function dedupeAvoidTopics(recentKeys) {
+  const seen = new Set();
+  const result = [];
+  for (const raw of Array.isArray(recentKeys) ? recentKeys : []) {
+    const key = String(raw || '').trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    result.push(key);
+  }
+  return result;
+}
+
 async function generateWithDify({
   apiKey,
   baseUrl,
@@ -439,7 +451,7 @@ async function generateWithDify({
               scene_scope: scope || DEFAULT_SCOPE,
               preferred_context: context || '政商务与日常社交并行',
               difficulty: difficulty || 'advanced',
-              avoid_topics: recentKeys.join(', '),
+              avoid_topics: dedupeAvoidTopics(recentKeys).join(', '),
               user_profile: userProfile || '',
               generation_request: '生成一个新的高阶审美与社交博弈实操情境'
             },
@@ -645,4 +657,4 @@ function createService({ db, apiKey, baseUrl, fetchImpl, syncBudgetMs, swr }) {
   return { getDailyPush };
 }
 
-module.exports = { initAestheticsPushTables, createService, pickFallback, FALLBACK_SCENARIOS };
+module.exports = { initAestheticsPushTables, createService, pickFallback, dedupeAvoidTopics, FALLBACK_SCENARIOS };

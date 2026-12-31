@@ -18,6 +18,7 @@ const {
   initAestheticsPushTables,
   createService: createAestheticsPushService,
   pickFallback,
+  dedupeAvoidTopics,
   FALLBACK_SCENARIOS,
 } = require('../services/aestheticsPushService');
 const {
@@ -154,4 +155,15 @@ test('P3-5 & P3-6: server.js 已注册 DELETE session 路由且 CLI 登录令牌
   assert.doesNotMatch(inviteSrc, /邀请令牌（仅显示一次）/);
   const matches = inviteSrc.match(/登录令牌（明文仅显示一次，可重复登录）/g) || [];
   assert.equal(matches.length, 2, 'add 与 reissue 两处文案均需更新');
+});
+
+test('方案1: dedupeAvoidTopics 无损去重保留顺序且绝不截断超长唯一列表', () => {
+  const duped = ['fallback-dinner', 'fallback-golf', 'fallback-dinner', '', '  ', 'fallback-opera', 'fallback-golf'];
+  assert.deepEqual(dedupeAvoidTopics(duped), ['fallback-dinner', 'fallback-golf', 'fallback-opera']);
+
+  const fortyLongKeys = Array.from({ length: 40 }, (_, i) => `executive-cultural-diplomacy-scenario-slug-${String(i + 1).padStart(2, '0')}`);
+  const joined = dedupeAvoidTopics([...fortyLongKeys, ...fortyLongKeys.slice(0, 10)]).join(', ');
+  assert.equal(dedupeAvoidTopics([...fortyLongKeys, ...fortyLongKeys]).length, 40);
+  assert.ok(joined.length > 1500, '超过 1500 字符仍应完整保留，绝不截断');
+  assert.ok(joined.includes(fortyLongKeys[39]), '末项 key 必须完整保留');
 });
