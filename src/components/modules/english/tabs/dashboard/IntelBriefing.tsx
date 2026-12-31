@@ -43,6 +43,11 @@ export interface IntelBriefingProps {
   setMaterialSentences?: (v: string[]) => void;
   vocabDetailsMap: Record<string, any>;
   asyncMeanings: Record<string, { meaning: string; phonetic?: string }>;
+  extractedMeanings?: Record<string, { meaning: string; phonetic?: string }>;
+  materialMeanings?: Record<string, { meaning: string; phonetic?: string }>;
+  loadingGlossKeys?: Record<string, boolean>;
+  failedGlossKeys?: Record<string, boolean>;
+  onRetryMeaning?: (text: string) => Promise<void> | void;
   handleAddWordToVocab: (
     text: string,
     category: VocabCategory,
@@ -92,6 +97,11 @@ export function IntelBriefing({
   setMaterialSentences,
   vocabDetailsMap,
   asyncMeanings,
+  extractedMeanings,
+  materialMeanings,
+  loadingGlossKeys,
+  failedGlossKeys,
+  onRetryMeaning,
   handleAddWordToVocab,
   fetchBilingualTranslation,
   getVocabCollectingZone,
@@ -291,6 +301,10 @@ export function IntelBriefing({
             extractedSentences={activeSentences}
             vocabDetailsMap={vocabDetailsMap}
             asyncMeanings={asyncMeanings}
+            seedMeanings={isMaterialTab ? materialMeanings : extractedMeanings}
+            loadingGlossKeys={loadingGlossKeys}
+            failedGlossKeys={failedGlossKeys}
+            onRetryMeaning={onRetryMeaning}
             handleAddWordToVocab={handleAddWordToVocab}
             fetchBilingualTranslation={fetchBilingualTranslation}
             getCollectingZone={getVocabCollectingZone}

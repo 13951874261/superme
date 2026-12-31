@@ -44,6 +44,7 @@ const {
   parseProfileDedupeXml,
   extractDedupeRawFromWorkflowData,
 } = require('./services/profileDedupe');
+const termGlossService = require('./services/termGlossService');
 
 const multer = require('multer');
 const uploadDir = process.env.TMP_VIDEO_DIR || path.join(__dirname, 'private', 'temp_videos');
@@ -377,6 +378,7 @@ db.prepare(`
     PRIMARY KEY (word_lower, edition)
   )
 `).run();
+termGlossService.ensureTermGlossTable(db);
 
 // ?????????????? (????????????????????????????????)
 db.prepare(`CREATE TABLE IF NOT EXISTS materials (id TEXT PRIMARY KEY, title TEXT, created_at INTEGER)`).run();
@@ -3892,6 +3894,35 @@ app.post('/api/vocab/lookup', (req, res) => {
   } catch (error) {
     console.error('[vocab/lookup]', error);
     res.status(500).json({ error: 'Database error' });
+  }
+});
+
+// 批量轻量释义查询（先查公共轻释义表 + 当前账号 vocabulary/dict_query_log，未命中 1 次 LLM 批译）
+app.post('/api/vocab/batch-gloss', async (req, res) => {
+  try {
+    const userId = requireVocabUserId(req, res);
+    if (!userId) return;
+    const rawTerms = Array.isArray(req.body?.terms) ? req.body.terms : [];
+    const terms = rawTerms
+      .map((t) => (typeof t === 'string' ? t.trim() : ''))
+      .filter(Boolean)
+      .slice(0, 40);
+    if (terms.length === 0) {
+      return res.json({ ok: true, meanings: {}, cacheHitCount: 0, llmFilledCount: 0, missingKeys: [] });
+    }
+    const contextHint = String(req.body?.contextHint || '').trim().slice(0, 120);
+    const cacheOnly = req.body?.cacheOnly === true;
+    const result = await termGlossService.resolveBatchGloss(db, {
+      terms,
+      userId,
+      contextHint,
+      allowLlm: !cacheOnly,
+      timeoutMs: 15000,
+    });
+    return res.json({ ok: true, ...result });
+  } catch (error) {
+    console.error('[vocab/batch-gloss]', error?.message || error);
+    return res.status(500).json({ ok: false, message: 'Batch gloss failed' });
   }
 });
 
@@ -7844,6 +7875,34 @@ app.post('/api/material/process-and-extract', async (req, res) => {
         }
       }
 
+      const wordStrings = wordsToReturn.map(i => typeof i === 'object' ? (i.word || i.text) : String(i));
+      const phraseStrings = phrasesToReturn.map(i => typeof i === 'object' ? (i.word || i.phrase || i.text) : String(i));
+      const sentenceStrings = sentencesToReturn.map(i => typeof i === 'object' ? (i.word || i.sentence || i.text) : String(i));
+
+      const seedMeanings = termGlossService.extractMeaningsFromItems([
+        ...wordsToReturn,
+        ...phrasesToReturn,
+        ...sentencesToReturn,
+      ]);
+      termGlossService.upsertGlossCacheBatch(db, seedMeanings, 'material_extract');
+      const allMaterialTerms = Array.from(new Set([...wordStrings, ...phraseStrings, ...sentenceStrings].map(s => String(s || '').trim()).filter(Boolean)));
+      const missingForGloss = allMaterialTerms.filter((t) => !seedMeanings[t.toLowerCase().trim()]);
+      let finalMeanings = { ...seedMeanings };
+      if (missingForGloss.length > 0) {
+        try {
+          const glossRes = await termGlossService.resolveBatchGloss(db, {
+            terms: missingForGloss,
+            userId: userId || '',
+            contextHint: topic || '',
+            allowLlm: true,
+            timeoutMs: 15000,
+          });
+          finalMeanings = { ...glossRes.meanings, ...seedMeanings };
+        } catch (glossErr) {
+          console.warn(`[Material Process - ${task.id}] Batch gloss fallback warning:`, glossErr.message);
+        }
+      }
+
       // 组装完成结果并标记任务完成
       taskQueue.updateTask(task.id, {
         status: 'completed',
@@ -7853,9 +7912,10 @@ app.post('/api/material/process-and-extract', async (req, res) => {
           topic: topic || 'Unknown Topic',
           name: fileObj.fileName || "Document",
           total: files.length,
-          words: wordsToReturn.map(i => typeof i === 'object' ? (i.word || i.text) : String(i)),
-          phrases: phrasesToReturn.map(i => typeof i === 'object' ? (i.word || i.phrase || i.text) : String(i)),
-          sentences: sentencesToReturn.map(i => typeof i === 'object' ? (i.word || i.sentence || i.text) : String(i)),
+          words: wordStrings,
+          phrases: phraseStrings,
+          sentences: sentenceStrings,
+          meanings: finalMeanings,
           addedSentenceCount,
           article: articleText,
           originalText: originalText || undefined,
@@ -7868,7 +7928,7 @@ app.post('/api/material/process-and-extract', async (req, res) => {
             {
               fileName: fileObj.fileName || "Document",
               summary: `Closed loop completed: cleared ${docIds.length} old documents, new file imported successfully. Model extracted ${vocabToInsert.length} terms. Vocab not auto-inserted; user must collect manually.`,
-              key_points: wordsToReturn.slice(0, 5).map(i => typeof i === 'object' ? (i.word || i.text) : String(i))
+              key_points: wordStrings.slice(0, 5)
             }
           ]
         },
@@ -8790,6 +8850,12 @@ const handleGetDailyExtractArticle = (req, res) => {
       triggerEmptyArticleVocabRepair(row, cacheSource);
     }
 
+    const cachedMeanings = termGlossService.readGlossCacheBatch(
+      db,
+      [...parsedWords, ...parsedPhrases, ...parsedSentences],
+      rawUserId
+    );
+
     const dataPayload = {
       id: row.id,
       userId: row.user_id,
@@ -8801,6 +8867,7 @@ const handleGetDailyExtractArticle = (req, res) => {
       words: parsedWords,
       phrases: parsedPhrases,
       sentences: parsedSentences,
+      meanings: cachedMeanings,
       duration: String(row.duration),
       inputSignature: row.input_signature,
       updatedAt: row.updated_at,
@@ -9223,6 +9290,29 @@ async function runDailyExtractAsync(taskId, requestBody, wordsLeft, phrasesLeft,
 
     console.log(`[Daily Extract Async] Completed ${taskId}. User ${userId} ${today} cached for display (no vocab book auto-insert).`);
 
+    const extractSeedMeanings = termGlossService.extractMeaningsFromItems([
+      ...vocabList,
+      ...(Array.isArray(parsedPhrases) ? parsedPhrases : []),
+    ]);
+    termGlossService.upsertGlossCacheBatch(db, extractSeedMeanings, 'daily_extract');
+    const allExtractTerms = Array.from(new Set([...displayWords, ...displayPhrases, ...displaySentences].map(s => String(s || '').trim()).filter(Boolean)));
+    const missingExtractGloss = allExtractTerms.filter((t) => !extractSeedMeanings[t.toLowerCase().trim()]);
+    let finalExtractMeanings = { ...extractSeedMeanings };
+    if (missingExtractGloss.length > 0) {
+      try {
+        const glossRes = await termGlossService.resolveBatchGloss(db, {
+          terms: missingExtractGloss,
+          userId: userId || '',
+          contextHint: topic || '',
+          allowLlm: true,
+          timeoutMs: 15000,
+        });
+        finalExtractMeanings = { ...glossRes.meanings, ...extractSeedMeanings };
+      } catch (glossErr) {
+        console.warn('[Daily Extract] Batch gloss fallback warning:', glossErr.message);
+      }
+    }
+
     const finalPayload = {
       message: 'Extraction complete: cached for display (no vocab book auto-insert).',
       quota: {
@@ -9236,6 +9326,7 @@ async function runDailyExtractAsync(taskId, requestBody, wordsLeft, phrasesLeft,
       words: displayWords,
       phrases: displayPhrases,
       sentences: displaySentences,
+      meanings: finalExtractMeanings,
       article: articleText,
       wordCount: displayWords.length,
       phraseCount: displayPhrases.length,

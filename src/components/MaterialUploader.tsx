@@ -11,7 +11,13 @@ import { showWarning } from './Toast';
 interface MaterialUploaderProps {
   topicHint?: string;
   onUploadSuccess?: (fileName: string) => void;
-  onExtractionSuccess?: (data?: { article: string, words: string[], phrases: string[], sentences?: string[] }) => void;
+  onExtractionSuccess?: (data?: {
+    article: string;
+    words: string[];
+    phrases: string[];
+    sentences?: string[];
+    meanings?: Record<string, { meaning: string; phonetic?: string }>;
+  }) => void;
   /** 资料抽屉等窄栏嵌入时隐藏 URL Tab，保留文件与视频字幕上传 */
   compact?: boolean;
 }

@@ -10,6 +10,10 @@ export interface VocabularyGridProps {
   extractedSentences: string[];
   vocabDetailsMap: Record<string, any>;
   asyncMeanings: Record<string, { meaning: string; phonetic?: string }>;
+  seedMeanings?: Record<string, { meaning: string; phonetic?: string }>;
+  loadingGlossKeys?: Record<string, boolean>;
+  failedGlossKeys?: Record<string, boolean>;
+  onRetryMeaning?: (text: string) => Promise<void> | void;
   handleAddWordToVocab: (
     text: string,
     category: VocabCategory,
@@ -29,6 +33,10 @@ export function VocabularyGrid({
   extractedSentences,
   vocabDetailsMap,
   asyncMeanings,
+  seedMeanings,
+  loadingGlossKeys,
+  failedGlossKeys,
+  onRetryMeaning,
   handleAddWordToVocab,
   fetchBilingualTranslation,
   getCollectingZone,
@@ -67,8 +75,40 @@ export function VocabularyGrid({
     if (!val) return '';
     if (val.includes('目标词的中文简明翻译')) return '';
     if (val.includes('中文释义加载中')) return '';
+    if (val.includes('释义查询中') || val.includes('翻译查询中')) return '';
     return val;
   };
+
+  const resolveMeaningState = (text: string, cleanKey: string, isSentence = false) => {
+    const details = vocabDetailsMap[cleanKey];
+    const meaning =
+      getDisplayMeaning(details?.meaning)
+      || getDisplayMeaning(asyncMeanings[cleanKey]?.meaning)
+      || getDisplayMeaning(seedMeanings?.[cleanKey]?.meaning);
+    const phonetic =
+      details?.phonetic
+      || asyncMeanings[cleanKey]?.phonetic
+      || seedMeanings?.[cleanKey]?.phonetic
+      || '';
+    const isLoading = !meaning && !!loadingGlossKeys?.[cleanKey];
+    const isFailed = !meaning && !isLoading;
+    const loadingText = isSentence ? '翻译查询中…' : '释义查询中…';
+    return { meaning, phonetic, isLoading, isFailed, loadingText, text };
+  };
+
+  const renderRetryButton = (text: string, className: string) => (
+    <button
+      type="button"
+      aria-label={`重试查询 ${text} 的释义`}
+      onClick={(e) => {
+        e.stopPropagation();
+        void onRetryMeaning?.(text);
+      }}
+      className={`cursor-pointer underline decoration-dotted underline-offset-2 hover:opacity-80 transition-opacity ${className}`}
+    >
+      暂无释义 · 点击重试
+    </button>
+  );
 
   return (
     <div className="flex flex-col gap-4 pt-4">
@@ -86,21 +126,13 @@ export function VocabularyGrid({
                 {extractedWords.map((rawWordItem) => {
                   const word = safeStr(rawWordItem);
                   if (!word) return null;
-                  const details = vocabDetailsMap[word.toLowerCase().trim()];
-                  const phonetic = details?.phonetic || '';
-
-                  let rawMeaning = getDisplayMeaning(details?.meaning);
                   const cleanKey = word.toLowerCase().trim();
-
-                  if (!rawMeaning) {
-                    if (asyncMeanings[cleanKey]?.meaning) {
-                      rawMeaning = asyncMeanings[cleanKey].meaning;
-                    } else {
-                      rawMeaning = '释义查询中…';
-                    }
-                  }
-
-                  const finalPhonetic = phonetic || asyncMeanings[cleanKey]?.phonetic || '';
+                  const {
+                    meaning: rawMeaning,
+                    phonetic: finalPhonetic,
+                    isLoading,
+                    loadingText,
+                  } = resolveMeaningState(word, cleanKey, false);
 
                   return (
                     <div
@@ -133,8 +165,14 @@ export function VocabularyGrid({
                           <span className="absolute inset-0 text-[10px] text-slate-400 font-medium tracking-wider transition-[opacity,transform] duration-300 group-hover:opacity-0 group-hover:translate-y-[-10px] flex items-center gap-1">
                             <Eye aria-hidden="true" className="w-3 h-3 opacity-70" /> 悬浮查看释义
                           </span>
-                          <span className="absolute inset-0 text-[11px] text-[var(--color-brand)] font-bold tracking-wide transition-[opacity,transform] duration-300 opacity-0 translate-y-[10px] group-hover:opacity-100 group-hover:translate-y-0 truncate">
-                            {rawMeaning}
+                          <span className="absolute inset-0 text-[11px] font-bold tracking-wide transition-[opacity,transform] duration-300 opacity-0 translate-y-[10px] group-hover:opacity-100 group-hover:translate-y-0 truncate">
+                            {rawMeaning ? (
+                              <span className="text-[var(--color-brand)]">{rawMeaning}</span>
+                            ) : isLoading ? (
+                              <span className="text-slate-400">{loadingText}</span>
+                            ) : (
+                              renderRetryButton(word, 'text-[11px] font-bold text-slate-400')
+                            )}
                           </span>
                         </div>
                       </div>
@@ -160,16 +198,11 @@ export function VocabularyGrid({
                   const phrase = safeStr(rawPhraseItem);
                   if (!phrase) return null;
                   const cleanKey = phrase.toLowerCase();
-                  const details = vocabDetailsMap[cleanKey];
-                  let rawMeaning = getDisplayMeaning(details?.meaning);
-
-                  if (!rawMeaning) {
-                    if (asyncMeanings[cleanKey]?.meaning) {
-                      rawMeaning = asyncMeanings[cleanKey].meaning;
-                    } else {
-                      rawMeaning = '释义查询中…';
-                    }
-                  }
+                  const {
+                    meaning: rawMeaning,
+                    isLoading,
+                    loadingText,
+                  } = resolveMeaningState(phrase, cleanKey, false);
 
                   return (
                     <div
@@ -201,13 +234,19 @@ export function VocabularyGrid({
                         </div>
                       </div>
 
-                      {rawMeaning && (
-                        <div className="mt-2.5 pt-2 border-t border-dashed border-slate-100/80">
+                      <div className="mt-2.5 pt-2 border-t border-dashed border-slate-100/80">
+                        {rawMeaning ? (
                           <p className="text-xs text-[var(--color-brand)] font-bold tracking-wide">
                             {rawMeaning}
                           </p>
-                        </div>
-                      )}
+                        ) : isLoading ? (
+                          <p className="text-xs text-slate-400 font-medium tracking-wide">
+                            {loadingText}
+                          </p>
+                        ) : (
+                          renderRetryButton(phrase, 'text-xs font-medium text-slate-400 tracking-wide')
+                        )}
+                      </div>
                     </div>
                   );
                 })}
@@ -230,16 +269,11 @@ export function VocabularyGrid({
                   const phrase = safeStr(rawSentenceItem);
                   if (!phrase) return null;
                   const cleanKey = phrase.toLowerCase();
-                  const details = vocabDetailsMap[cleanKey];
-                  let rawMeaning = getDisplayMeaning(details?.meaning);
-
-                  if (!rawMeaning) {
-                    if (asyncMeanings[cleanKey]?.meaning) {
-                      rawMeaning = asyncMeanings[cleanKey].meaning;
-                    } else {
-                      rawMeaning = '翻译查询中…';
-                    }
-                  }
+                  const {
+                    meaning: rawMeaning,
+                    isLoading,
+                    loadingText,
+                  } = resolveMeaningState(phrase, cleanKey, true);
 
                   return (
                     <div
@@ -271,13 +305,19 @@ export function VocabularyGrid({
                         </div>
                       </div>
 
-                      {rawMeaning && (
-                        <div className="mt-2.5 pt-2 border-t border-dashed border-slate-100/80">
+                      <div className="mt-2.5 pt-2 border-t border-dashed border-slate-100/80">
+                        {rawMeaning ? (
                           <p className="text-xs text-slate-600 font-medium leading-relaxed">
                             {rawMeaning}
                           </p>
-                        </div>
-                      )}
+                        ) : isLoading ? (
+                          <p className="text-xs text-slate-400 font-medium leading-relaxed">
+                            {loadingText}
+                          </p>
+                        ) : (
+                          renderRetryButton(phrase, 'text-xs font-medium text-slate-400 leading-relaxed')
+                        )}
+                      </div>
                     </div>
                   );
                 })}

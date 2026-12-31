@@ -584,6 +584,47 @@ export async function getVocabByWord(word: string): Promise<VocabEntry | null> {
   return res?.items?.[0] || null;
 }
 
+export interface GlossEntry {
+  meaning: string;
+  phonetic?: string;
+}
+
+/** 批量轻量释义查询（先查公共轻释义表与当前账号生词库/词典日志，未命中由后端 1 次 LLM 批译） */
+export async function batchGlossTerms(
+  terms: string[],
+  options?: { contextHint?: string; cacheOnly?: boolean; signal?: AbortSignal },
+): Promise<Record<string, GlossEntry>> {
+  const validTerms = Array.from(
+    new Set(terms.map((t) => (typeof t === 'string' ? t.trim() : '')).filter(Boolean))
+  ).slice(0, 40);
+  if (validTerms.length === 0) return {};
+
+  const uid = getAppUserId();
+  const res = await request<{ ok?: boolean; meanings?: Record<string, GlossEntry> }>('/batch-gloss', {
+    method: 'POST',
+    body: JSON.stringify({
+      terms: validTerms,
+      userId: uid,
+      ...(options?.contextHint ? { contextHint: options.contextHint.slice(0, 120) } : {}),
+      ...(options?.cacheOnly ? { cacheOnly: true } : {}),
+    }),
+    signal: options?.signal,
+    timeoutMs: 20000,
+    silent: true,
+  });
+
+  const rawMap = res?.meanings && typeof res.meanings === 'object' ? res.meanings : {};
+  const normalized: Record<string, GlossEntry> = {};
+  for (const [k, v] of Object.entries(rawMap)) {
+    const key = String(k || '').toLowerCase().trim();
+    const meaning = typeof v === 'string' ? v.trim() : String(v?.meaning || '').trim();
+    if (!key || !meaning) continue;
+    const phonetic = typeof v === 'object' && v?.phonetic ? String(v.phonetic).trim() : '';
+    normalized[key] = phonetic ? { meaning, phonetic } : { meaning };
+  }
+  return normalized;
+}
+
 /** 批量点查词条（单次上限 100，按账号隔离；同屏并发自动去重合并） */
 export async function lookupVocabWords(
   words: string[],

@@ -532,6 +532,10 @@ export default function GlobalTaskCenter() {
           learnSet('super_agent_last_generated_words', JSON.stringify(result.words || []));
           learnSet('super_agent_last_generated_phrases', JSON.stringify(result.phrases || []));
           learnSet('super_agent_last_generated_sentences', JSON.stringify(result.sentences || []));
+          learnSet(
+            'super_agent_last_generated_meanings',
+            JSON.stringify(result.meanings && typeof result.meanings === 'object' ? result.meanings : {})
+          );
           learnSet('super_agent_intel_source', taskName || '每日系统生成');
           window.dispatchEvent(new CustomEvent('intel-data-refreshed'));
         }
@@ -542,6 +546,10 @@ export default function GlobalTaskCenter() {
           learnSet('super_agent_material_words', JSON.stringify(result.words || []));
           learnSet('super_agent_material_phrases', JSON.stringify(result.phrases || []));
           learnSet('super_agent_material_sentences', JSON.stringify(result.sentences || []));
+          learnSet(
+            'super_agent_material_meanings',
+            JSON.stringify(result.meanings && typeof result.meanings === 'object' ? result.meanings : {})
+          );
           learnSet('super_agent_material_source', `材料整理: ${taskName}`);
           window.dispatchEvent(new CustomEvent('material-data-refreshed'));
         }

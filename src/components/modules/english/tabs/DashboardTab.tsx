@@ -17,7 +17,7 @@ import Confetti from '../../../Confetti';
 import { playSuccess, playError, playScan } from '../../../../utils/soundEffects';
 import { checkThemeMastery, setThemeFocus } from '../../../../services/trainingAPI';
 import { getAppUserId } from '../../../../utils/profileHelper';
-import { lookupVocabWords, getVocabItem, queryDictionaryWithCache, peekDictionaryCache } from '../../../../services/vocabAPI';
+import { lookupVocabWords, getVocabItem, queryDictionaryWithCache, peekDictionaryCache, batchGlossTerms, type GlossEntry } from '../../../../services/vocabAPI';
 import { useVocabCollect } from '../../../../hooks/useVocabCollect';
 import { VOCAB_ZONE_LABEL, type VocabCategory } from '../../../../utils/vocabZoneLabels';
 import { notifyBackgroundHandoff } from '../../../../utils/backgroundHandoff';
@@ -155,11 +155,39 @@ export default function DashboardTab() {
     }
   };
 
+  const readStoredMeanings = (key: string): Record<string, GlossEntry> => {
+    try {
+      const parsed = JSON.parse(learnGet(key) || '{}');
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  };
+
+  const normalizeMeaningsMap = (raw: any): Record<string, GlossEntry> => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+    const out: Record<string, GlossEntry> = {};
+    for (const [k, v] of Object.entries(raw)) {
+      const key = String(k || '').toLowerCase().trim();
+      const meaning = typeof v === 'string' ? v.trim() : String((v as any)?.meaning || '').trim();
+      if (!key || !meaning) continue;
+      const phonetic = typeof v === 'object' && (v as any)?.phonetic ? String((v as any).phonetic).trim() : '';
+      out[key] = phonetic ? { meaning, phonetic } : { meaning };
+    }
+    return out;
+  };
+
   const [briefingTab, setBriefingTab] = useState<'longform' | 'material'>('longform');
+  const [extractedMeanings, setExtractedMeanings] = useState<Record<string, GlossEntry>>(() =>
+    readStoredMeanings('super_agent_last_generated_meanings')
+  );
   const [materialArticle, setMaterialArticle] = useState<string>(() => learnGet('super_agent_material_article') || '');
   const [materialWords, setMaterialWords] = useState<string[]>(() => readStoredArray('super_agent_material_words'));
   const [materialPhrases, setMaterialPhrases] = useState<string[]>(() => readStoredArray('super_agent_material_phrases'));
   const [materialSentences, setMaterialSentences] = useState<string[]>(() => readStoredArray('super_agent_material_sentences'));
+  const [materialMeanings, setMaterialMeanings] = useState<Record<string, GlossEntry>>(() =>
+    readStoredMeanings('super_agent_material_meanings')
+  );
   const [materialSource, setMaterialSource] = useState<string>(() => learnGet('super_agent_material_source') || '上传材料');
 
   const [intelSource, setIntelSource] = useState<string>(() => {
@@ -247,6 +275,7 @@ export default function DashboardTab() {
       setExtractedWords(JSON.parse(learnGet('super_agent_last_generated_words') || '[]'));
       setExtractedPhrases(JSON.parse(learnGet('super_agent_last_generated_phrases') || '[]'));
       setExtractedSentences(JSON.parse(learnGet('super_agent_last_generated_sentences') || '[]'));
+      setExtractedMeanings(readStoredMeanings('super_agent_last_generated_meanings'));
       setIntelSource(learnGet('super_agent_intel_source') || '每日系统生成');
       if (article) setBriefingTab('longform');
     };
@@ -260,6 +289,7 @@ export default function DashboardTab() {
     setMaterialWords(readStoredArray('super_agent_material_words'));
     setMaterialPhrases(readStoredArray('super_agent_material_phrases'));
     setMaterialSentences(readStoredArray('super_agent_material_sentences'));
+    setMaterialMeanings(readStoredMeanings('super_agent_material_meanings'));
     setMaterialSource(learnGet('super_agent_material_source') || '上传材料');
   }, []);
 
@@ -277,6 +307,7 @@ export default function DashboardTab() {
     setExtractedWords(JSON.parse(learnGet('super_agent_last_generated_words') || '[]'));
     setExtractedPhrases(JSON.parse(learnGet('super_agent_last_generated_phrases') || '[]'));
     setExtractedSentences(JSON.parse(learnGet('super_agent_last_generated_sentences') || '[]'));
+    setExtractedMeanings(readStoredMeanings('super_agent_last_generated_meanings'));
     setIntelSource(learnGet('super_agent_intel_source') || '每日系统生成');
   }, []);
 
@@ -324,6 +355,11 @@ export default function DashboardTab() {
         if (detail?.words) setMaterialWords(detail.words);
         if (detail?.phrases) setMaterialPhrases(detail.phrases);
         if (detail?.sentences) setMaterialSentences(detail.sentences);
+        if (detail?.meanings && typeof detail.meanings === 'object') {
+          const norm = normalizeMeaningsMap(detail.meanings);
+          setMaterialMeanings(norm);
+          learnSet('super_agent_material_meanings', JSON.stringify(norm));
+        }
         setBriefingTab('material');
         return;
       }
@@ -340,6 +376,11 @@ export default function DashboardTab() {
       if (detail?.sentences) {
         setExtractedSentences(detail.sentences);
       }
+      if (detail?.meanings && typeof detail.meanings === 'object') {
+        const norm = normalizeMeaningsMap(detail.meanings);
+        setExtractedMeanings(norm);
+        learnSet('super_agent_last_generated_meanings', JSON.stringify(norm));
+      }
       refreshIntelData();
     };
 
@@ -355,12 +396,18 @@ export default function DashboardTab() {
 
   // 缓存今日提纯词汇的音标和释义详情
   const [vocabDetailsMap, setVocabDetailsMap] = useState<Record<string, any>>({});
+  const vocabDetailsMapRef = useRef<Record<string, any>>({});
+  useEffect(() => {
+    vocabDetailsMapRef.current = vocabDetailsMap;
+  }, [vocabDetailsMap]);
   const [vocabDetailsReady, setVocabDetailsReady] = useState(false);
-  const [asyncMeanings, setAsyncMeanings] = useState<Record<string, { meaning: string; phonetic?: string }>>({});
+  const [asyncMeanings, setAsyncMeanings] = useState<Record<string, GlossEntry>>({});
   const asyncMeaningsRef = useRef(asyncMeanings);
   useEffect(() => {
     asyncMeaningsRef.current = asyncMeanings;
   }, [asyncMeanings]);
+  const [loadingGlossKeys, setLoadingGlossKeys] = useState<Record<string, boolean>>({});
+  const [failedGlossKeys, setFailedGlossKeys] = useState<Record<string, boolean>>({});
 
   /** 使用 ref 跟踪 pending 翻译请求与失败冷却表（同步更新，避免重复请求风暴） */
   const pendingTranslationsRef = useRef<Set<string>>(new Set());
@@ -525,37 +572,111 @@ export default function DashboardTab() {
     }
   };
 
-  // 1. 延迟低优先级批量补译 useEffect（先同步回填本地缓存，首屏核心数据完成后再发剩余请求）
+  // 单条释义重试：优先走轻批译 batchGlossTerms，未命中再兜底 1 次 dict-query
+  const handleRetryMeaning = useCallback(async (text: string) => {
+    const cleanText = String(text || '').trim();
+    const keyStr = cleanText.toLowerCase();
+    if (!keyStr || pendingTranslationsRef.current.has(keyStr)) return;
+
+    failedTranslationsRef.current.delete(keyStr);
+    pendingTranslationsRef.current.add(keyStr);
+    setFailedGlossKeys((prev) => {
+      if (!prev[keyStr]) return prev;
+      const next = { ...prev };
+      delete next[keyStr];
+      return next;
+    });
+    setLoadingGlossKeys((prev) => ({ ...prev, [keyStr]: true }));
+
+    try {
+      let resolved: GlossEntry | null = null;
+      try {
+        const glossMap = await batchGlossTerms([cleanText], { contextHint: theme });
+        const hit = glossMap[keyStr];
+        if (hit?.meaning) resolved = hit;
+      } catch {
+        // fallback below
+      }
+
+      if (!resolved) {
+        const res = await translationLimiter.run(() => queryDictionaryWithCache({
+          word: cleanText,
+          dictType: 'en_zh_bidirectional',
+        }));
+        if (res.ok && res.payload) {
+          const payload = res.payload as any;
+          const mainTrans = getDisplayMeaning(payload.translation_main || payload.meaning_zh || payload.meaning || '');
+          const phone = String(payload.phonetic || '').trim();
+          if (mainTrans) {
+            resolved = phone ? { meaning: mainTrans, phonetic: phone } : { meaning: mainTrans };
+          }
+        }
+      }
+
+      if (resolved?.meaning) {
+        failedTranslationsRef.current.delete(keyStr);
+        setAsyncMeanings((prev) => ({ ...prev, [keyStr]: resolved! }));
+      } else {
+        failedTranslationsRef.current.set(keyStr, Date.now());
+        setFailedGlossKeys((prev) => ({ ...prev, [keyStr]: true }));
+      }
+    } catch {
+      failedTranslationsRef.current.set(keyStr, Date.now());
+      setFailedGlossKeys((prev) => ({ ...prev, [keyStr]: true }));
+    } finally {
+      pendingTranslationsRef.current.delete(keyStr);
+      setLoadingGlossKeys((prev) => {
+        if (!prev[keyStr]) return prev;
+        const next = { ...prev };
+        delete next[keyStr];
+        return next;
+      });
+    }
+  }, [theme, translationLimiter]);
+
+  // 1. 当前页签优先批量补译 useEffect（零盲等、不打断进行中请求、失败显式可重试）
   useEffect(() => {
     if (!vocabDetailsReady || activeTab !== 'dashboard') return undefined;
     let active = true;
-    let idleId: number | undefined;
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
 
-    const allTextItems = [
-      ...extractedWords.map(w => safeToStr(w)),
-      ...extractedPhrases.map(p => safeToStr(p)),
-      ...extractedSentences.map(s => safeToStr(s)),
-      ...materialWords.map(w => safeToStr(w)),
-      ...materialPhrases.map(p => safeToStr(p)),
-      ...materialSentences.map(s => safeToStr(s))
-    ].filter(Boolean);
+    const isMaterial = briefingTab === 'material';
+    const activeItems = (isMaterial
+      ? [
+          ...materialWords.map((w) => safeToStr(w)),
+          ...materialPhrases.map((p) => safeToStr(p)),
+          ...materialSentences.map((s) => safeToStr(s)),
+        ]
+      : [
+          ...extractedWords.map((w) => safeToStr(w)),
+          ...extractedPhrases.map((p) => safeToStr(p)),
+          ...extractedSentences.map((s) => safeToStr(s)),
+        ]
+    ).filter(Boolean);
 
-    const uniqueWords = [...new Set(allTextItems)];
+    const activeSeedMeanings = isMaterial ? materialMeanings : extractedMeanings;
+    const uniqueWords = [...new Set(activeItems)];
+    const currentDetailsMap = vocabDetailsMapRef.current;
 
-    // 第一步：同步批量回填 L1/L2 词典缓存命中的条目（零请求）
-    const cacheHits: Record<string, { meaning: string; phonetic?: string }> = {};
+    // 第一步：同步批量回填 seedMeanings / L1-L2 词典缓存命中的条目（零请求）
+    const cacheHits: Record<string, GlossEntry> = {};
     const toTranslate: string[] = [];
     for (const word of uniqueWords) {
       const key = word.toLowerCase().trim();
-      if (!key || vocabDetailsMap[key] || asyncMeaningsRef.current[key]) continue;
+      if (!key) continue;
+      if (
+        getDisplayMeaning(currentDetailsMap[key]?.meaning)
+        || getDisplayMeaning(asyncMeaningsRef.current[key]?.meaning)
+        || getDisplayMeaning(activeSeedMeanings[key]?.meaning)
+      ) {
+        continue;
+      }
       const cached = peekDictionaryCache({ word, dictType: 'en_zh_bidirectional' });
       if (cached?.ok && cached.payload) {
         const payload = cached.payload as any;
-        const mainTrans = payload.translation_main || payload.meaning_zh || payload.meaning || '';
-        const phone = payload.phonetic || '';
+        const mainTrans = getDisplayMeaning(payload.translation_main || payload.meaning_zh || payload.meaning || '');
+        const phone = String(payload.phonetic || '').trim();
         if (mainTrans) {
-          cacheHits[key] = { meaning: mainTrans, phonetic: phone };
+          cacheHits[key] = phone ? { meaning: mainTrans, phonetic: phone } : { meaning: mainTrans };
           continue;
         }
       }
@@ -567,74 +688,97 @@ export default function DashboardTab() {
     }
 
     if (Object.keys(cacheHits).length > 0) {
-      setAsyncMeanings(prev => ({ ...cacheHits, ...prev }));
+      setAsyncMeanings((prev) => ({ ...cacheHits, ...prev }));
     }
 
     if (toTranslate.length === 0) return undefined;
 
-    // 第二步：延后至浏览器空闲时再低优先级逐个补译，复用单一 concurrency=2 限制器
-    const kickOff = () => {
-      if (!active) return;
-      for (const word of toTranslate) {
-        const key = word.toLowerCase().trim();
-        if (pendingTranslationsRef.current.has(key) || asyncMeaningsRef.current[key]) continue;
-        pendingTranslationsRef.current.add(key);
-        void translationLimiter.run(async () => {
-          if (!active) return;
-          try {
-            const res = await queryDictionaryWithCache({
-              word,
-              dictType: 'en_zh_bidirectional',
-            });
-            if (!active) return;
-            if (res.ok && res.payload) {
-              const payload = res.payload as any;
-              const mainTrans = payload.translation_main || payload.meaning_zh || payload.meaning || '';
-              const phone = payload.phonetic || '';
-              if (mainTrans) {
-                failedTranslationsRef.current.delete(key);
-                setAsyncMeanings(prev => ({
-                  ...prev,
-                  [key]: { meaning: mainTrans, phonetic: phone }
-                }));
-              }
-            } else {
-              failedTranslationsRef.current.set(key, Date.now());
-            }
-          } catch (err) {
-            failedTranslationsRef.current.set(key, Date.now());
-            console.warn(`Failed to translate "${word}":`, err);
-          } finally {
-            pendingTranslationsRef.current.delete(key);
-          }
-        });
-      }
-    };
-
-    if (typeof requestIdleCallback === 'function') {
-      idleId = requestIdleCallback(kickOff, { timeout: 1800 });
-    } else {
-      timeoutId = setTimeout(kickOff, 800);
+    // 第二步：直接分批（每批最多 15 条）调用轻量批量接口 POST /api/vocab/batch-gloss
+    const BATCH_SIZE = 15;
+    const chunks: string[][] = [];
+    for (let i = 0; i < toTranslate.length; i += BATCH_SIZE) {
+      chunks.push(toTranslate.slice(i, i + BATCH_SIZE));
     }
+
+    const keysToStart = toTranslate.map((w) => w.toLowerCase().trim());
+    keysToStart.forEach((k) => pendingTranslationsRef.current.add(k));
+    setLoadingGlossKeys((prev) => {
+      const next = { ...prev };
+      keysToStart.forEach((k) => { next[k] = true; });
+      return next;
+    });
+    setFailedGlossKeys((prev) => {
+      const next = { ...prev };
+      keysToStart.forEach((k) => { delete next[k]; });
+      return next;
+    });
+
+    void (async () => {
+      for (const chunk of chunks) {
+        if (!active) break;
+        const chunkKeys = chunk.map((w) => w.toLowerCase().trim());
+        try {
+          const glossMap = await batchGlossTerms(chunk, { contextHint: theme });
+          if (!active) break;
+          const resolvedHits: Record<string, GlossEntry> = {};
+          const missedKeys: string[] = [];
+          for (const k of chunkKeys) {
+            const hit = glossMap[k];
+            if (hit?.meaning) {
+              failedTranslationsRef.current.delete(k);
+              resolvedHits[k] = hit;
+            } else {
+              failedTranslationsRef.current.set(k, Date.now());
+              missedKeys.push(k);
+            }
+          }
+          if (Object.keys(resolvedHits).length > 0) {
+            setAsyncMeanings((prev) => ({ ...prev, ...resolvedHits }));
+          }
+          if (missedKeys.length > 0) {
+            setFailedGlossKeys((prev) => {
+              const next = { ...prev };
+              missedKeys.forEach((k) => { next[k] = true; });
+              return next;
+            });
+          }
+        } catch (err) {
+          console.warn('Batch gloss failed:', err);
+          if (!active) break;
+          chunkKeys.forEach((k) => failedTranslationsRef.current.set(k, Date.now()));
+          setFailedGlossKeys((prev) => {
+            const next = { ...prev };
+            chunkKeys.forEach((k) => { next[k] = true; });
+            return next;
+          });
+        } finally {
+          chunkKeys.forEach((k) => pendingTranslationsRef.current.delete(k));
+          setLoadingGlossKeys((prev) => {
+            const next = { ...prev };
+            chunkKeys.forEach((k) => { delete next[k]; });
+            return next;
+          });
+        }
+      }
+    })();
 
     return () => {
       active = false;
-      if (idleId !== undefined && typeof cancelIdleCallback === 'function') {
-        cancelIdleCallback(idleId);
-      }
-      if (timeoutId !== undefined) clearTimeout(timeoutId);
+      keysToStart.forEach((k) => pendingTranslationsRef.current.delete(k));
     };
   }, [
     vocabDetailsReady,
     activeTab,
+    briefingTab,
     extractedWords,
     extractedPhrases,
     extractedSentences,
+    extractedMeanings,
     materialWords,
     materialPhrases,
     materialSentences,
-    vocabDetailsMap,
-    translationLimiter,
+    materialMeanings,
+    theme,
   ]);
 
   // 2. 加载词汇详情与监听 vocab-updated 事件的 useEffect
@@ -799,10 +943,13 @@ export default function DashboardTab() {
         setExtractedWords(exactRes.data.words || []);
         setExtractedPhrases(exactRes.data.phrases || []);
         setExtractedSentences(exactRes.data.sentences || []);
+        const exactMeanings = normalizeMeaningsMap((exactRes.data as any).meanings);
+        setExtractedMeanings(exactMeanings);
         learnSet('super_agent_last_generated_article', exactRes.data.article);
         learnSet('super_agent_last_generated_words', JSON.stringify(exactRes.data.words || []));
         learnSet('super_agent_last_generated_phrases', JSON.stringify(exactRes.data.phrases || []));
         learnSet('super_agent_last_generated_sentences', JSON.stringify(exactRes.data.sentences || []));
+        learnSet('super_agent_last_generated_meanings', JSON.stringify(exactMeanings));
         playSuccess();
         setIsAutoGenerating(false);
         return;
@@ -844,6 +991,11 @@ export default function DashboardTab() {
         if (result.sentences) {
           setExtractedSentences(result.sentences);
           learnSet('super_agent_last_generated_sentences', JSON.stringify(result.sentences));
+        }
+        if (result.meanings && typeof result.meanings === 'object') {
+          const norm = normalizeMeaningsMap(result.meanings);
+          setExtractedMeanings(norm);
+          learnSet('super_agent_last_generated_meanings', JSON.stringify(norm));
         }
 
         const vocabSource = result.vocabSource as 'dify' | 'fallback' | 'empty' | undefined;
@@ -969,11 +1121,13 @@ export default function DashboardTab() {
       setExtractedWords([]);
       setExtractedPhrases([]);
       setExtractedSentences([]);
+      setExtractedMeanings({});
       setIsArticleExpanded(false);
       learnRemove('super_agent_last_generated_article');
       learnRemove('super_agent_last_generated_words');
       learnRemove('super_agent_last_generated_phrases');
       learnRemove('super_agent_last_generated_sentences');
+      learnRemove('super_agent_last_generated_meanings');
       
       // 重新拉取最新的配额状态
       await loadQuotaStatus();
@@ -1152,6 +1306,11 @@ export default function DashboardTab() {
           setMaterialSentences={setMaterialSentences}
           vocabDetailsMap={vocabDetailsMap}
           asyncMeanings={asyncMeanings}
+          extractedMeanings={extractedMeanings}
+          materialMeanings={materialMeanings}
+          loadingGlossKeys={loadingGlossKeys}
+          failedGlossKeys={failedGlossKeys}
+          onRetryMeaning={handleRetryMeaning}
           handleAddWordToVocab={handleAddWordToVocab}
           fetchBilingualTranslation={fetchBilingualTranslation}
           getVocabCollectingZone={getVocabCollectingZone}
@@ -1170,12 +1329,15 @@ export default function DashboardTab() {
               setMaterialWords(data.words || []);
               setMaterialPhrases(data.phrases || []);
               setMaterialSentences(sentences);
+              const matMeanings = normalizeMeaningsMap(data.meanings);
+              setMaterialMeanings(matMeanings);
               setMaterialSource('上传材料');
               setBriefingTab('material');
               learnSet('super_agent_material_article', data.article || '');
               learnSet('super_agent_material_words', JSON.stringify(data.words || []));
               learnSet('super_agent_material_phrases', JSON.stringify(data.phrases || []));
               learnSet('super_agent_material_sentences', JSON.stringify(sentences));
+              learnSet('super_agent_material_meanings', JSON.stringify(matMeanings));
               learnSet('super_agent_material_source', '上传材料');
 
               showNotice('dashboard', '整理完成！请到「上传材料」标签查看生词、短语和句型，再逐条点「+ 政商务」或「+ 全场景」', 'success');
