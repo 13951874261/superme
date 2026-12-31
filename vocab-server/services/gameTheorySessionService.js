@@ -509,7 +509,83 @@ function createGameTheorySessionService({ db, baseUrl, keys }) {
     return normalizeRoles(parsed.roles);
   }
 
+  const DRAFT_CLEANUP_INTERVAL_MS = 10 * 60 * 1000;
+  let lastDraftCleanupAt = 0;
+
+  function cleanupStaleDrafts({
+    ttlMs = Number(process.env.GAME_THEORY_DRAFT_TTL_MS || 24 * 60 * 60 * 1000),
+    now = Date.now(),
+  } = {}) {
+    const safeTtlMs = Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : 24 * 60 * 60 * 1000;
+    const cutoff = now - safeTtlMs;
+    const staleRows = db.prepare(`
+      SELECT id FROM game_theory_sessions
+      WHERE status = 'draft' AND COALESCE(current_round, 0) = 0 AND updated_at < ?
+    `).all(cutoff);
+    if (!staleRows.length) return { deleted: 0, ids: [] };
+    const deleteRounds = db.prepare('DELETE FROM game_theory_session_rounds WHERE session_id = ?');
+    const deleteRoles = db.prepare('DELETE FROM game_theory_session_roles WHERE session_id = ?');
+    const deleteSess = db.prepare('DELETE FROM game_theory_sessions WHERE id = ?');
+    const ids = staleRows.map((row) => row.id);
+    if (typeof db.transaction === 'function') {
+      db.transaction((list) => {
+        for (const id of list) {
+          deleteRounds.run(id);
+          deleteRoles.run(id);
+          deleteSess.run(id);
+        }
+      })(ids);
+    } else {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const id of ids) {
+          deleteRounds.run(id);
+          deleteRoles.run(id);
+          deleteSess.run(id);
+        }
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+    return { deleted: ids.length, ids };
+  }
+
+  function maybeCleanupStaleDrafts(now = Date.now()) {
+    if (now - lastDraftCleanupAt < DRAFT_CLEANUP_INTERVAL_MS) return;
+    lastDraftCleanupAt = now;
+    try {
+      cleanupStaleDrafts({ now });
+    } catch (_) {
+      // 后台草稿回收失败不阻断主流程
+    }
+  }
+
+  function deleteSession(sessionId, userId) {
+    loadSession(sessionId, userId);
+    const removeAll = (id) => {
+      db.prepare('DELETE FROM game_theory_session_rounds WHERE session_id = ?').run(id);
+      db.prepare('DELETE FROM game_theory_session_roles WHERE session_id = ?').run(id);
+      db.prepare('DELETE FROM game_theory_sessions WHERE id = ?').run(id);
+    };
+    if (typeof db.transaction === 'function') {
+      db.transaction(removeAll)(sessionId);
+    } else {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        removeAll(sessionId);
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+    return { deleted: true, session_id: sessionId };
+  }
+
   async function startSession(body = {}) {
+    maybeCleanupStaleDrafts();
     const userId = String(body.userId || 'default-user');
     const scene_type = pickEnum(body.scene_type, SCENE_TYPES, '');
     const game_model = pickEnum(body.game_model, GAME_MODELS, '');
@@ -604,6 +680,7 @@ function createGameTheorySessionService({ db, baseUrl, keys }) {
   }
 
   function listSessions(userId) {
+    maybeCleanupStaleDrafts();
     const rows = db.prepare(`
       SELECT * FROM game_theory_sessions
       WHERE user_id = ? AND status IN ('draft', 'active', 'paused')
@@ -966,6 +1043,8 @@ function createGameTheorySessionService({ db, baseUrl, keys }) {
     startSession,
     getSession,
     listSessions,
+    deleteSession,
+    cleanupStaleDrafts,
     updateRoles,
     controlSession,
     submitRound,

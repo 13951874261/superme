@@ -5,14 +5,22 @@ let audioCtx: AudioContext | null = null;
 let globalVolume = 0.5;
 
 function readSoundEnabled(): boolean {
-  if (typeof window === 'undefined') return true;
-  return localStorage.getItem(SOUND_ENABLED_KEY) !== 'false';
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return true;
+  try {
+    return localStorage.getItem(SOUND_ENABLED_KEY) !== 'false';
+  } catch {
+    return true;
+  }
 }
 
 function readGlobalVolume(): number {
-  if (typeof window === 'undefined') return 0.5;
-  const stored = parseFloat(localStorage.getItem(SOUND_VOLUME_KEY) || '0.5');
-  return Number.isFinite(stored) ? Math.max(0, Math.min(1, stored)) : 0.5;
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return 0.5;
+  try {
+    const stored = parseFloat(localStorage.getItem(SOUND_VOLUME_KEY) || '0.5');
+    return Number.isFinite(stored) ? Math.max(0, Math.min(1, stored)) : 0.5;
+  } catch {
+    return 0.5;
+  }
 }
 
 globalVolume = readGlobalVolume();
@@ -37,16 +45,32 @@ if (typeof window !== 'undefined') {
 
 function getAudioContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
-  const Ctx = window.AudioContext || (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-  if (!Ctx) return null;
+  try {
+    const Ctx = window.AudioContext || (window as Window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!Ctx) return null;
 
-  if (!audioCtx) {
-    audioCtx = new Ctx();
+    if (!audioCtx) {
+      audioCtx = new Ctx();
+    }
+    if (audioCtx.state === 'suspended') {
+      audioCtx.resume().catch(() => {});
+    }
+    return audioCtx;
+  } catch {
+    return null;
   }
-  if (audioCtx.state === 'suspended') {
-    audioCtx.resume().catch(() => {});
-  }
-  return audioCtx;
+}
+
+function safePlay(fn: (ctx: AudioContext, t: number) => void): () => void {
+  return () => {
+    try {
+      const ctx = getAudioContext();
+      if (!ctx || !readSoundEnabled()) return;
+      fn(ctx, ctx.currentTime);
+    } catch {
+      // 忽略自动播放受限或无音频设备环境下的 WebAudio 异常
+    }
+  };
 }
 
 function ev(scale = 1): number {
@@ -177,157 +201,106 @@ function warmAlert(ctx: AudioContext, freq: number, endFreq: number, t: number, 
 // ─── 导出音效函数 ───
 
 /** 点击：轻盈的钟琴短触 + 微噪声质感 */
-export const playClick = () => {
-  const ctx = getAudioContext();
-  if (!ctx || !readSoundEnabled()) return;
-  const t = ctx.currentTime;
+export const playClick = safePlay((ctx, t) => {
   bellTone(ctx, 1800, t, 0.06, ev(0.12));
   noiseBurst(ctx, t, 0.025, ev(0.03), 6000);
-};
+});
 
 /** 成功：温暖的马林巴琶音上行（C5 → E5 → G5） */
-export const playSuccess = () => {
-  const ctx = getAudioContext();
-  if (!ctx || !readSoundEnabled()) return;
-  const t = ctx.currentTime;
+export const playSuccess = safePlay((ctx, t) => {
   const notes = [523.25, 659.25, 783.99];
   notes.forEach((f, i) => {
     marimbaTone(ctx, f, t + i * 0.09, 0.18, ev(0.13));
   });
-};
+});
 
 /** 错误：柔和的三角波下行 + 低频底蕴 */
-export const playError = () => {
-  const ctx = getAudioContext();
-  if (!ctx || !readSoundEnabled()) return;
-  const t = ctx.currentTime;
+export const playError = safePlay((ctx, t) => {
   warmAlert(ctx, 380, 180, t, 0.28, ev(0.1));
-};
+});
 
 /** 翻页/加入词库：纸张沙沙声 + 轻微音调扫动 */
-export const playPageTurn = () => {
-  const ctx = getAudioContext();
-  if (!ctx || !readSoundEnabled()) return;
-  const t = ctx.currentTime;
+export const playPageTurn = safePlay((ctx, t) => {
   noiseBurst(ctx, t, 0.12, ev(0.08), 2800);
   bellTone(ctx, 420, t + 0.02, 0.08, ev(0.04));
-};
+});
 
 /** 水滴声：共鸣腔水滴 */
-export const playWaterDrop = () => {
-  const ctx = getAudioContext();
-  if (!ctx || !readSoundEnabled()) return;
-  const t = ctx.currentTime;
+export const playWaterDrop = safePlay((ctx, t) => {
   resonantDrop(ctx, 1600, t, 0.12, ev(0.1));
-};
+});
 
 /** 确认/通关水滴 */
-export const playDrop = () => {
-  const ctx = getAudioContext();
-  if (!ctx || !readSoundEnabled()) return;
-  const t = ctx.currentTime;
+export const playDrop = safePlay((ctx, t) => {
   resonantDrop(ctx, 1200, t, 0.1, ev(0.12));
-};
+});
 
 /** Tab/模块切换：双钟琴快闪 */
-export const playSwitch = () => {
-  const ctx = getAudioContext();
-  if (!ctx || !readSoundEnabled()) return;
-  const t = ctx.currentTime;
+export const playSwitch = safePlay((ctx, t) => {
   bellTone(ctx, 1200, t, 0.05, ev(0.1));
   bellTone(ctx, 1500, t + 0.06, 0.05, ev(0.08));
-};
+});
 
 /** 面板展开/折叠：泛音绽放 */
-export const playReveal = () => {
-  const ctx = getAudioContext();
-  if (!ctx || !readSoundEnabled()) return;
-  const t = ctx.currentTime;
+export const playReveal = safePlay((ctx, t) => {
   bellTone(ctx, 440, t, 0.15, ev(0.07));
   bellTone(ctx, 880, t + 0.03, 0.12, ev(0.05));
   noiseBurst(ctx, t, 0.06, ev(0.025), 4000);
-};
+});
 
 /** AI 处理/扫描：柔和脉冲 */
-export const playScan = () => {
-  const ctx = getAudioContext();
-  if (!ctx || !readSoundEnabled()) return;
-  const t = ctx.currentTime;
+export const playScan = safePlay((ctx, t) => {
   bellTone(ctx, 660, t, 0.14, ev(0.06));
   noiseBurst(ctx, t + 0.02, 0.05, ev(0.02), 5000);
-};
+});
 
 /** 滑块拖动：微触感 */
-export const playDrag = () => {
-  const ctx = getAudioContext();
-  if (!ctx || !readSoundEnabled()) return;
-  const t = ctx.currentTime;
+export const playDrag = safePlay((ctx, t) => {
   bellTone(ctx, 1400, t, 0.03, ev(0.05));
-};
+});
 
 /** 表单验证通过：明亮的双音钟琴 */
-export const playValidatePass = () => {
-  const ctx = getAudioContext();
-  if (!ctx || !readSoundEnabled()) return;
-  const t = ctx.currentTime;
+export const playValidatePass = safePlay((ctx, t) => {
   bellTone(ctx, 523.25, t, 0.12, ev(0.1));
   bellTone(ctx, 783.99, t + 0.08, 0.12, ev(0.08));
-};
+});
 
 /** 表单验证失败：柔和警告 */
-export const playValidateFail = () => {
-  const ctx = getAudioContext();
-  if (!ctx || !readSoundEnabled()) return;
-  const t = ctx.currentTime;
+export const playValidateFail = safePlay((ctx, t) => {
   warmAlert(ctx, 350, 160, t, 0.2, ev(0.08));
-};
+});
 
 /** 口语沙盘 - 发送消息：清脆水滴送出 */
-export const playSendMessage = () => {
-  const ctx = getAudioContext();
-  if (!ctx || !readSoundEnabled()) return;
-  const t = ctx.currentTime;
+export const playSendMessage = safePlay((ctx, t) => {
   resonantDrop(ctx, 1400, t, 0.08, ev(0.1));
   bellTone(ctx, 2200, t + 0.02, 0.04, ev(0.04));
-};
+});
 
 /** 口语沙盘 - 开始录音：温暖启动音 */
-export const playRecordStart = () => {
-  const ctx = getAudioContext();
-  if (!ctx || !readSoundEnabled()) return;
-  const t = ctx.currentTime;
+export const playRecordStart = safePlay((ctx, t) => {
   bellTone(ctx, 880, t, 0.08, ev(0.09));
   bellTone(ctx, 1320, t + 0.06, 0.06, ev(0.06));
-};
+});
 
 /** 口语沙盘 - 停止录音：沉稳收束 */
-export const playRecordStop = () => {
-  const ctx = getAudioContext();
-  if (!ctx || !readSoundEnabled()) return;
-  const t = ctx.currentTime;
+export const playRecordStop = safePlay((ctx, t) => {
   marimbaTone(ctx, 660, t, 0.08, ev(0.1));
-};
+});
 
 /** 口语沙盘 - 场景切换 */
 export const playSceneSwitch = () => playPageTurn();
 
 /** 口语沙盘 - 突破 */
-export const playBreakthrough = () => {
-  const ctx = getAudioContext();
-  if (!ctx || !readSoundEnabled()) return;
-  const t = ctx.currentTime;
+export const playBreakthrough = safePlay((ctx, t) => {
   marimbaTone(ctx, 784, t, 0.1, ev(0.12));
   bellTone(ctx, 1568, t + 0.08, 0.12, ev(0.08));
-};
+});
 
 /** 口语沙盘 - 角色切换 */
-export const playRoleSwitch = () => {
-  const ctx = getAudioContext();
-  if (!ctx || !readSoundEnabled()) return;
-  const t = ctx.currentTime;
+export const playRoleSwitch = safePlay((ctx, t) => {
   bellTone(ctx, 1000, t, 0.05, ev(0.09));
   bellTone(ctx, 1260, t + 0.055, 0.05, ev(0.07));
-};
+});
 
 // 兼容老音效函数映射
 export const playSuccessCyber = () => playSuccess();

@@ -531,8 +531,13 @@ function VocabularyBookComponent({ embedded = false }: { embedded?: boolean }) {
                   compact
                   currentTab={vocabTab}
                   words={words.length ? words : undefined}
+                  totalCount={stats.total}
                   onExported={(count) => {
                     setExportHint(`已导出 ${count} 条`);
+                    window.setTimeout(() => setExportHint(null), 2500);
+                  }}
+                  onQueued={() => {
+                    setExportHint('已提交后台导出');
                     window.setTimeout(() => setExportHint(null), 2500);
                   }}
                   onError={(msg) => {

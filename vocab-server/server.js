@@ -10582,6 +10582,17 @@ app.get('/api/game-theory/session/:sessionId', (req, res) => {
   }
 });
 
+app.delete('/api/game-theory/session/:sessionId', (req, res) => {
+  try {
+    const userId = req.auth?.userId || req.query.userId || req.body?.userId || 'default-user';
+    const result = gameTheorySession.deleteSession(req.params.sessionId, userId);
+    res.json({ success: true, ...result });
+  } catch (err) {
+    console.error('删除多人博弈会话失败:', err);
+    sendGameTheorySessionError(res, err);
+  }
+});
+
 app.post('/api/game-theory/session/:sessionId/roles', (req, res) => {
   try {
     const userId = req.body?.userId || 'default-user';

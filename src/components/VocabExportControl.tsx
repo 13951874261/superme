@@ -1,21 +1,31 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Download, ChevronDown, Loader2 } from 'lucide-react';
-import type { VocabEntry } from '../services/vocabAPI';
+import { lookupVocabWords, type VocabEntry } from '../services/vocabAPI';
 import {
+  buildVocabCsv,
+  downloadCsvText,
+  filterWordsForExport,
+  normalizeVocabEntry,
   type VocabExportScope,
   type VocabTabCategory,
 } from '../utils/vocabCsvExport';
+import { getAppUserId } from '../utils/profileHelper';
 import { useTask } from './TaskContext';
 import { notifyBackgroundHandoff } from '../utils/backgroundHandoff';
 
+const DIRECT_EXPORT_THRESHOLD = 200;
+
 interface VocabExportControlProps {
   currentTab: VocabTabCategory;
-  /** 若已有词表缓存可传入，避免重复请求；否则内部拉取 getAllWords */
+  /** 若已有词表缓存可传入，避免重复请求；否则内部拉取 /api/vocab/list */
   words?: VocabEntry[];
+  /** 当前账号总词条数（用于判断是否直接前端导出） */
+  totalCount?: number;
   /** 紧凑侧栏样式 */
   compact?: boolean;
   className?: string;
   onExported?: (count: number, scope: VocabExportScope) => void;
+  onQueued?: (scope: VocabExportScope) => void;
   onError?: (message: string) => void;
 }
 
@@ -34,9 +44,11 @@ const ADVANCED_OPTIONS: Array<{ scope: VocabExportScope; label: string; hint: st
 export default function VocabExportControl({
   currentTab,
   words,
+  totalCount,
   compact = false,
   className = '',
   onExported,
+  onQueued,
   onError,
 }: VocabExportControlProps) {
   const [open, setOpen] = useState(false);
@@ -55,11 +67,76 @@ export default function VocabExportControl({
     return () => document.removeEventListener('mousedown', onDoc);
   }, [open]);
 
+  const fetchSmallListWithPayload = async (scope: VocabExportScope): Promise<VocabEntry[]> => {
+    const canReuseWords = scope === 'current_tab'
+      && Array.isArray(words)
+      && words.length > 0
+      && (totalCount === undefined || words.length >= totalCount);
+    let baseList: VocabEntry[] = [];
+
+    if (canReuseWords) {
+      baseList = words;
+    } else {
+      const uid = getAppUserId();
+      const pageSize = 100;
+      for (let offset = 0; offset < DIRECT_EXPORT_THRESHOLD; offset += pageSize) {
+        const res = await fetch(
+          `/api/vocab/list?light=1&limit=${pageSize}&offset=${offset}&userId=${encodeURIComponent(uid)}`,
+        );
+        if (!res.ok) {
+          throw new Error(`读取词表失败: HTTP ${res.status}`);
+        }
+        const data = await res.json();
+        const items = Array.isArray(data?.items) ? data.items : [];
+        baseList.push(...items);
+        if (!data?.hasMore || items.length < pageSize) break;
+      }
+    }
+
+    const lightIds = baseList.filter((w) => w._light && w.word).map((w) => w.word);
+    if (lightIds.length === 0) return baseList;
+
+    const hydratedById = new Map<string, VocabEntry>();
+    for (let i = 0; i < lightIds.length; i += 100) {
+      const chunk = lightIds.slice(i, i + 100);
+      const hydrated = await lookupVocabWords(chunk, { includePayload: true });
+      for (const item of hydrated) {
+        if (item?.id) hydratedById.set(item.id, item);
+      }
+    }
+
+    return baseList.map((entry) => hydratedById.get(entry.id) || entry);
+  };
+
   const runExport = async (scope: VocabExportScope, anchor?: HTMLElement | null) => {
     if (busy) return;
     setBusy(true);
     setOpen(false);
     try {
+      const shouldDirectExport = totalCount !== undefined
+        ? totalCount <= DIRECT_EXPORT_THRESHOLD
+        : Boolean(words && words.length > 0 && words.length <= DIRECT_EXPORT_THRESHOLD);
+
+      if (shouldDirectExport) {
+        const fullList = await fetchSmallListWithPayload(scope);
+        const filtered = filterWordsForExport(fullList, scope, currentTab);
+        if (filtered.length === 0) {
+          try {
+            const { showToast } = await import('./Toast');
+            showToast({ message: '当前范围内暂无可导出词条', type: 'info' });
+          } catch {}
+          return;
+        }
+        const normalized = filtered.map((entry) => normalizeVocabEntry(entry));
+        downloadCsvText(buildVocabCsv(normalized), `vocab-${scope}`);
+        onExported?.(normalized.length, scope);
+        try {
+          const { showToast } = await import('./Toast');
+          showToast({ message: `已导出 ${normalized.length} 条词条`, type: 'success' });
+        } catch {}
+        return;
+      }
+
       const response = await fetch('/api/vocab/export-background', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -73,7 +150,6 @@ export default function VocabExportControl({
         throw new Error(data.error || '创建后台导出任务失败');
       }
 
-      // 添加
       addTask({
         id: data.taskId,
         type: 'vocab_export' as any,
@@ -89,7 +165,7 @@ export default function VocabExportControl({
         tone: 'success',
       });
 
-      onExported?.(0, scope);
+      onQueued?.(scope);
     } catch (e: any) {
       console.error('发起导出失败:', e);
       onError?.('导出失败，请稍后重试');

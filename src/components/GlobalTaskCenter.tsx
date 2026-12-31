@@ -407,6 +407,17 @@ export default function GlobalTaskCenter() {
     window.addEventListener('open-book-job', open); void open(); return () => { stopped = true; window.clearTimeout(timer); window.removeEventListener('open-book-job', open); };
   }, [bookFeatureEnabled, setIsOpen]);
 
+  React.useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setIsOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, setIsOpen]);
+
   const finishedCount =
     cronRuns.filter((r) => ['completed', 'failed', 'partial_failed'].includes(r.status)).length +
     tasks.filter((t) => t.status === 'completed' || t.status === 'failed').length;
@@ -551,8 +562,12 @@ export default function GlobalTaskCenter() {
       )}
 
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="后台任务中心"
+        aria-hidden={!isOpen}
         className={`fixed top-0 right-0 h-full w-full sm:w-[440px] bg-white shadow-2xl z-[100] flex flex-col transition-all duration-300 ease-in-out border-l border-gray-100 ${
-          isOpen ? 'translate-x-0' : 'translate-x-full'
+          isOpen ? 'translate-x-0 visible pointer-events-auto' : 'translate-x-full invisible pointer-events-none'
         }`}
       >
         <div className="px-6 py-5 border-b border-gray-100 flex justify-between items-center bg-[#F8F9FA]">
@@ -582,7 +597,10 @@ export default function GlobalTaskCenter() {
               </button>
             )}
             <button
+              type="button"
               onClick={() => setIsOpen(false)}
+              aria-label="关闭后台任务中心"
+              title="关闭"
               className="p-1.5 rounded-full hover:bg-gray-200 text-gray-500 transition-colors cursor-pointer"
             >
               <X className="w-5 h-5" />

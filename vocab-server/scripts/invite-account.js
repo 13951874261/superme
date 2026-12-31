@@ -102,13 +102,13 @@ function main(argv = process.argv.slice(2)) {
     if (command === 'add') {
       const result = addAccount(db, userId);
       if (result.alreadyExists) console.log(`已在名单中: ${result.userId}；请用 reissue 签发新令牌`);
-      else console.log(`已加入名单: ${result.userId}\n邀请令牌（仅显示一次）: ${result.inviteToken}`);
+      else console.log(`已加入名单: ${result.userId}\n登录令牌（明文仅显示一次，可重复登录）: ${result.inviteToken}`);
       return 0;
     }
     if (command === 'reissue') {
       const result = reissueAccount(db, userId);
       if (!result.ok) { console.error(result.error); return 1; }
-      console.log(`已重新签发: ${result.userId}\n邀请令牌（仅显示一次）: ${result.inviteToken}`);
+      console.log(`已重新签发: ${result.userId}\n登录令牌（明文仅显示一次，可重复登录）: ${result.inviteToken}`);
       return 0;
     }
     const result = removeAccount(db, userId);

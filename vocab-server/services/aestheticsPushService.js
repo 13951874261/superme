@@ -392,10 +392,20 @@ function normalizeScenario(value) {
 }
 
 function pickFallback(recentKeys) {
-  const unused = FALLBACK_SCENARIOS.filter((item) => !recentKeys.includes(item.dedupe_key));
+  const keys = Array.isArray(recentKeys) ? recentKeys : [];
+  const unused = FALLBACK_SCENARIOS.filter((item) => !keys.includes(item.dedupe_key));
   if (unused.length) return unused[0];
-  const oldestKey = recentKeys[recentKeys.length - 1];
-  return FALLBACK_SCENARIOS.find((item) => item.dedupe_key === oldestKey) || FALLBACK_SCENARIOS[0];
+  // recentKeys 按 created_at DESC 排列：取每条兜底场景最近一次出现的下标，选择下标最大（最久未推送）的一项实现真 LRU 轮换
+  let bestItem = FALLBACK_SCENARIOS[0];
+  let oldestLastSeenIdx = -1;
+  for (const item of FALLBACK_SCENARIOS) {
+    const lastSeenIdx = keys.indexOf(item.dedupe_key);
+    if (lastSeenIdx > oldestLastSeenIdx) {
+      oldestLastSeenIdx = lastSeenIdx;
+      bestItem = item;
+    }
+  }
+  return bestItem;
 }
 
 async function generateWithDify({
@@ -635,4 +645,4 @@ function createService({ db, apiKey, baseUrl, fetchImpl, syncBudgetMs, swr }) {
   return { getDailyPush };
 }
 
-module.exports = { initAestheticsPushTables, createService, FALLBACK_SCENARIOS };
+module.exports = { initAestheticsPushTables, createService, pickFallback, FALLBACK_SCENARIOS };

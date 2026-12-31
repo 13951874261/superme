@@ -21,6 +21,7 @@ import { getAppUserId, injectUserProfileAndTime } from '../../utils/profileHelpe
 import { AESTHETICS_RULES_MIN, evaluateRulesTipQuality, ensureMinRules, nextSelectedAfterDailyPush } from '../../utils/aestheticsRulesTips';
 import { ensureAestheticsResult } from '../../utils/aestheticsResultGuard';
 import { ASYNC_AI_HEADERS, resolveAsyncAiResponse } from '../../utils/aiTaskPoller';
+import { learnGet, learnSet } from '../../utils/learnLocal';
 import { showError, showWarning } from '../Toast';
 
 
@@ -380,7 +381,23 @@ export default function EntertainmentModule() {
 
   const [reflectionInput, setReflectionInput] = useState('');
 
-  const [reflectionResult, setReflectionResult] = useState<any>(null);
+  const [reflectionResult, setReflectionResult] = useState<{
+    isLocalMemo: true;
+    contextLabel: string;
+    savedAt: string;
+    keyPoints: string[];
+    checklist: string[];
+    rawSummary: string;
+  } | null>(() => {
+    try {
+      const saved = learnGet('aesthetics_reflection_memo');
+      if (!saved) return null;
+      const parsed = JSON.parse(saved);
+      return parsed && parsed.isLocalMemo && Array.isArray(parsed.keyPoints) ? parsed : null;
+    } catch {
+      return null;
+    }
+  });
 
 
 
@@ -832,22 +849,43 @@ export default function EntertainmentModule() {
 
 
 
-  // ---------------- 6. 每日复盘总结 ----------------
+  // ---------------- 6. 每日复盘总结（本地结构化备忘，非 AI 评估） ----------------
 
   const handleGenerateReflection = () => {
-
-    if (!reflectionInput.trim()) return;
-
+    const cleaned = reflectionInput.trim();
+    if (!cleaned) return;
     triggerSuccess();
 
-    setReflectionResult({
-
-      gain: "今日在线上对【政商务饭局与敬酒】及【古典音乐鉴赏】情境进行了分析，初步摸清了“杯口低于长官”这一潜规则的物理时机，同时在智力博弈对抗中体验了期望值防线。进阶竞争力的核心正是在这些细微克制处显露。",
-
-      focus: "明日重点训练【中式雅集】的香道微力量控制，并在德州/21点博弈中继续锤炼控制下注回撤的心理定力。"
-
+    const segments = cleaned
+      .split(/[。！？；;\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const keyPoints = segments.slice(0, 5);
+    const activeTitle = selectedScenario?.title || dailyPush?.title || '未绑定具体情境';
+    const savedAt = new Date().toLocaleString('zh-CN', {
+      hour12: false,
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
     });
-
+    const checklist = [
+      '回顾上述记录中哪一个动作或措辞最影响对方反应。',
+      '下次遇到类似场景前，提前确定 1 条不越界的分寸底线。',
+      '如涉重要关系节点，可将具体对话原文带入「场景研判」获取分析。',
+    ];
+    const memo = {
+      isLocalMemo: true as const,
+      contextLabel: activeTitle,
+      savedAt,
+      keyPoints: keyPoints.length > 0 ? keyPoints : [cleaned],
+      checklist,
+      rawSummary: cleaned.slice(0, 300),
+    };
+    setReflectionResult(memo);
+    try {
+      learnSet('aesthetics_reflection_memo', JSON.stringify(memo));
+    } catch {}
   };
 
 
@@ -1817,9 +1855,14 @@ export default function EntertainmentModule() {
 
               <div className="flex flex-col border-b border-zinc-100 pb-3">
 
-                <h3 className="text-xs font-bold text-zinc-800 uppercase tracking-widest">每日社交/审美感悟备忘录</h3>
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <h3 className="text-xs font-bold text-zinc-800 uppercase tracking-widest">每日社交/审美感悟备忘录</h3>
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-zinc-100 text-zinc-600 border border-zinc-200">
+                    本地结构化备忘（非 AI 评估）
+                  </span>
+                </div>
 
-                <p className="text-[11px] text-zinc-400 mt-0.5">记录今日真实线下社交的得失、审美感悟与体会，系统将量化生成复盘报告。</p>
+                <p className="text-[11px] text-zinc-400 mt-0.5">记录今日真实线下社交得失与审美感悟，按要点整理为本地复盘备忘（仅本地保存，不调用 AI 诊断）。</p>
 
               </div>
 
@@ -1843,15 +1886,17 @@ export default function EntertainmentModule() {
 
               <button 
 
+                type="button"
+
                 onClick={handleGenerateReflection}
 
                 disabled={!reflectionInput.trim()}
 
-                className="bg-zinc-900 hover:bg-zinc-800 text-white font-bold text-xs py-2.5 px-6 rounded-lg transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+                className="bg-zinc-900 hover:bg-zinc-800 text-white font-bold text-xs py-2.5 px-6 rounded-lg transition-all disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
 
               >
 
-                生成今日社交/审美收获复盘
+                整理为本地复盘备忘
 
               </button>
 
@@ -1875,19 +1920,32 @@ export default function EntertainmentModule() {
 
                   <div className="absolute left-0 top-0 bottom-0 w-[4px] bg-zinc-900" />
 
-                  <h4 className="text-xs font-bold text-zinc-800 mb-2">⭐ 今日社交/审美收获</h4>
+                  <div className="flex items-center justify-between gap-2 mb-2 flex-wrap">
+                    <h4 className="text-xs font-bold text-zinc-800">📝 记录要点整理</h4>
+                    <span className="text-[10px] text-zinc-400 font-mono">本地备忘 · {reflectionResult.savedAt}</span>
+                  </div>
 
-                  <p className="text-xs leading-relaxed text-zinc-600">{reflectionResult.gain}</p>
+                  <p className="text-[10px] text-zinc-500 mb-2">关联情境：{reflectionResult.contextLabel}</p>
+
+                  <ul className="space-y-1.5 text-xs leading-relaxed text-zinc-700 list-disc pl-4">
+                    {reflectionResult.keyPoints.map((pt, idx) => (
+                      <li key={idx}>{pt}</li>
+                    ))}
+                  </ul>
 
                 </div>
 
                 <div className="bg-white border border-zinc-200/80 rounded-xl p-6 shadow-[0_2px_8px_rgba(0,0,0,0.04)] relative overflow-hidden">
 
-                  <div className="absolute left-0 top-0 bottom-0 w-[4px] bg-zinc-900" />
+                  <div className="absolute left-0 top-0 bottom-0 w-[4px] bg-zinc-400" />
 
-                  <h4 className="text-xs font-bold text-zinc-800 mb-2">🎯 明日高阶娱乐重点</h4>
+                  <h4 className="text-xs font-bold text-zinc-800 mb-2">🎯 下一步自查清单（非 AI 评估）</h4>
 
-                  <p className="text-xs leading-relaxed text-zinc-600">{reflectionResult.focus}</p>
+                  <ul className="space-y-1.5 text-xs leading-relaxed text-zinc-600 list-disc pl-4">
+                    {reflectionResult.checklist.map((item, idx) => (
+                      <li key={idx}>{item}</li>
+                    ))}
+                  </ul>
 
                 </div>
 

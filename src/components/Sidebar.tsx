@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, memo } from 'react';
 import { ChevronLeft, ChevronRight, MessageSquare, Search, BookOpen, Calendar, CheckCircle2, RefreshCw, Languages, Type, BookA, BrainCircuit, ChevronUp, ChevronDown, Lock, Edit3 } from 'lucide-react';
-import { motion, AnimatePresence } from 'motion/react';
+import { motion } from 'motion/react';
 import ChatModule from './ChatModule';
 import DictionaryPanel from './DictionaryPanel';
 import VocabularyBook from './VocabularyBook';
@@ -567,6 +567,7 @@ function SidebarComponent({
                  <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
                    {!isEditingCareer && (
                      <button 
+                       type="button"
                        onClick={() => {
                          playClick();
                          setCareerEditData({ ...careerPath });
@@ -585,16 +586,8 @@ function SidebarComponent({
                <div className={`grid transition-[grid-template-rows,opacity] duration-300 ease-out ${isCareerOpen ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0 pointer-events-none'}`}>
                  <div className="overflow-hidden">
                    <div className="p-4 haptic-card my-1 relative overflow-hidden">
-                     <AnimatePresence mode="wait">
-                       {!isEditingCareer ? (
-                         <motion.div
-                           key="view"
-                           initial={{ opacity: 0, y: 5 }}
-                           animate={{ opacity: 1, y: 0 }}
-                           exit={{ opacity: 0, y: -5 }}
-                           transition={{ duration: 0.2 }}
-                           className="space-y-3"
-                         >
+                     {!isEditingCareer ? (
+                       <div key="view" className="space-y-3">
                            <div>
                              <span className="text-[9px] text-slate-400 font-bold uppercase tracking-widest block mb-0.5">起点职位 (History)</span>
                              <span className="text-xs font-semibold text-slate-600">{careerPath.history}</span>
@@ -617,16 +610,9 @@ function SidebarComponent({
                                <div className="bg-gradient-to-r from-zinc-400 to-[#FF5722] h-1.5 transition-all duration-500" style={{ width: `${careerPath.progress}%` }}></div>
                              </div>
                            </div>
-                         </motion.div>
-                       ) : (
-                         <motion.div
-                           key="edit"
-                           initial={{ opacity: 0, y: 5 }}
-                           animate={{ opacity: 1, y: 0 }}
-                           exit={{ opacity: 0, y: -5 }}
-                           transition={{ duration: 0.2 }}
-                           className="space-y-3"
-                         >
+                       </div>
+                     ) : (
+                       <div key="edit" className="space-y-3">
                            <div className="space-y-2.5">
                              <div>
                                <label className="text-[9px] text-slate-400 font-bold uppercase tracking-widest block mb-1">起点职位 (History)</label>
@@ -679,8 +665,10 @@ function SidebarComponent({
 
                            <div className="flex gap-2 pt-2">
                              <button 
+                               type="button"
                                onClick={() => {
                                  playPageTurn();
+                                 setCareerEditData({ ...careerPath });
                                  setIsEditingCareer(false);
                                }}
                                className="flex-1 py-1.5 text-[10px] font-bold text-slate-400 hover:text-slate-600 border border-slate-200 hover:border-slate-300 rounded-lg transition-colors cursor-pointer"
@@ -688,6 +676,7 @@ function SidebarComponent({
                                取消
                              </button>
                              <button 
+                               type="button"
                                onClick={() => {
                                  playPageTurn();
                                  const next = saveCareerPathForAccount(careerEditData);
@@ -702,9 +691,8 @@ function SidebarComponent({
                                保存并推演
                              </button>
                            </div>
-                         </motion.div>
-                       )}
-                     </AnimatePresence>
+                       </div>
+                     )}
                    </div>
                  </div>
                </div>
