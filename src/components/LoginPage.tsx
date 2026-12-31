@@ -3,6 +3,7 @@ import { ArrowRight, ShieldAlert } from 'lucide-react';
 import { playClick, playSuccess, playError } from '../utils/soundEffects';
 import { initializeAuthenticatedUserSession } from '../utils/profileHelper';
 import { login } from '../services/authAPI';
+import { attemptChunkErrorReload, isDynamicImportChunkError } from '../utils/chunkRecovery';
 
 interface LoginPageProps {
   onUnlock: () => void;
@@ -70,6 +71,7 @@ export default function LoginPage({ onUnlock }: LoginPageProps) {
     slowHintTimerRef.current = window.setTimeout(() => {
       setShowSlowHint(true);
     }, 3000);
+    let loginSucceeded = false;
     try {
       const result = await login(trimmed, inviteToken);
       if (!result.success) {
@@ -81,14 +83,27 @@ export default function LoginPage({ onUnlock }: LoginPageProps) {
       }
 
       if (!result.userId) throw new Error('Authenticated userId missing');
+      loginSucceeded = true;
       playSuccess();
       await initializeAuthenticatedUserSession(result.userId);
       onUnlock();
     } catch (err) {
       console.warn('[LoginPage] login failed:', err);
+      if (isDynamicImportChunkError(err)) {
+        if (attemptChunkErrorReload()) return;
+        playError();
+        setErrorField('form');
+        setErrorMsg('系统已更新，请刷新页面后重试');
+        inputRef.current?.focus();
+        return;
+      }
       playError();
       setErrorField('form');
-      setErrorMsg('暂时无法验证，请稍后重试');
+      setErrorMsg(
+        loginSucceeded
+          ? '登录已通过，但初始化会话失败，请刷新页面重试'
+          : '暂时无法验证，请稍后重试',
+      );
       inputRef.current?.focus();
     } finally {
       if (slowHintTimerRef.current !== null) {
