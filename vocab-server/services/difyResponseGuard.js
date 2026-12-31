@@ -109,9 +109,20 @@ function createDifyStreamAnswerCollector({ mergeAnswer }) {
   return { processLine, finalize, getError: () => streamError };
 }
 
+const DIFY_ALLOWED_GENRES = new Set(['news', 'podcast', 'meeting', 'reading']);
+
+function mapGenreToDify(genre) {
+  const g = String(genre || '').trim().toLowerCase();
+  if (DIFY_ALLOWED_GENRES.has(g)) return g;
+  if (g === 'email' || g === 'report') return 'reading';
+  if (g === 'negotiation' || g === 'presentation') return 'meeting';
+  return 'meeting';
+}
+
 module.exports = {
   sanitizeUpstreamErrorMessage,
   assertDifyWorkflowSucceeded,
   safeJsonParse,
   createDifyStreamAnswerCollector,
+  mapGenreToDify,
 };

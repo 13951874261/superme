@@ -2672,8 +2672,10 @@ async function generateListenLongScriptSync(inputs, userId = 'default-user') {
   const duration = String((inputs && inputs.duration) || '1');
   const maxAttempts = 2; // ??????? 1 ????? D1????? + warning
   let lastAnswer = '';
+  const { mapGenreToDify } = require('./services/difyResponseGuard');
   const safeInputs = {
     ...(inputs || {}),
+    genre: mapGenreToDify(inputs?.genre),
     user_current_profile: resolveProfileForDify(
       userId,
       inputs?.user_current_profile,
@@ -8937,10 +8939,11 @@ async function runDailyExtractAsync(taskId, requestBody, wordsLeft, phrasesLeft,
     if (!difyApiKey) throw new Error('缺少长文生成 API KEY');
     const baseUrl = process.env.VITE_DIFY_API_BASE_URL || process.env.DIFY_API_BASE_URL || 'https://dify.234124123.xyz/v1';
 
+    const { mapGenreToDify } = require('./services/difyResponseGuard');
     const requestInputs = injectOralSystemTime({
       theme: topic || "General Business",
       cefr_level: cefrLevel,
-      genre,
+      genre: mapGenreToDify(genre),
       duration: String(duration),
       history_exclude: historyExclude,
       user_flaws: userFlaws,

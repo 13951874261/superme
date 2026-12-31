@@ -9,6 +9,7 @@ const {
   assertDifyWorkflowSucceeded,
   createDifyStreamAnswerCollector,
   sanitizeUpstreamErrorMessage,
+  mapGenreToDify,
 } = require('../services/difyResponseGuard');
 const insightSpeakProxy = require('../services/insightSpeakProxy');
 const dailyPackService = require('../services/dailyPackService');
@@ -168,4 +169,21 @@ test('用例7: server.js 契约检查：移除 grammar-polish 假 200 与 ascens
   assert.ok(ascStart >= 0, '必须存在 ascension 路由');
   assert.ok(!ascBlock.includes('????????????'), 'ascension 路由不得保留乱码错误文案');
   assert.match(ascBlock, /assertDifyWorkflowSucceeded/);
+});
+
+test('用例8: mapGenreToDify 映射扩展体裁枚举且 server.js 两处长文入参调用并保留原始缓存键', () => {
+  assert.equal(mapGenreToDify('report'), 'reading');
+  assert.equal(mapGenreToDify('email'), 'reading');
+  assert.equal(mapGenreToDify('negotiation'), 'meeting');
+  assert.equal(mapGenreToDify('presentation'), 'meeting');
+  assert.equal(mapGenreToDify('news'), 'news');
+  assert.equal(mapGenreToDify('podcast'), 'podcast');
+  assert.equal(mapGenreToDify('meeting'), 'meeting');
+  assert.equal(mapGenreToDify('reading'), 'reading');
+  assert.equal(mapGenreToDify('unknown_genre'), 'meeting');
+
+  const serverSrc = fs.readFileSync(path.join(__dirname, '../server.js'), 'utf8');
+  assert.match(serverSrc, /genre:\s*mapGenreToDify\(inputs\?\.genre\)/);
+  assert.match(serverSrc, /genre:\s*mapGenreToDify\(genre\)/);
+  assert.match(serverSrc, /genre:\s*genre\s*\|\|\s*'meeting'/);
 });
