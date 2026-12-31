@@ -17,6 +17,27 @@ declare global {
 
 const LOGIN_TIMEOUT_MS = 8000;
 
+let sessionController = new AbortController();
+
+export function getSessionSignal(): AbortSignal {
+  return sessionController.signal;
+}
+
+export function isSessionAborted(): boolean {
+  return sessionController.signal.aborted;
+}
+
+export function abortActiveSessionRequests(): void {
+  if (!sessionController.signal.aborted) {
+    sessionController.abort();
+  }
+}
+
+export function resetSessionLifecycle(): AbortSignal {
+  sessionController = new AbortController();
+  return sessionController.signal;
+}
+
 export async function getSession(): Promise<SessionResult> {
   const res = await fetch('/api/auth/session', { credentials: 'include' });
   return res.ok ? res.json() : null;

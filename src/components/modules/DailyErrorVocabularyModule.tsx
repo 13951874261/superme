@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { BookOpen, RefreshCw, Loader2, AlertTriangle, CheckCircle2 } from 'lucide-react';
-import { buildDailyPackQueryInput, getTodayDailyPack, regenerateDailyPack, withDailyPackRace, waitDailyPackUntilReady, DAILY_PACK_RACE_MS, friendlyDailyPackError } from '../../services/dailyPackAPI';
+import { buildDailyPackQueryInput, getTodayDailyPack, regenerateDailyPack, withDailyPackRace, waitDailyPackUntilReady, DAILY_PACK_RACE_MS, friendlyDailyPackError, isDailyPackAbortedError } from '../../services/dailyPackAPI';
+import { isSessionAborted } from '../../services/authAPI';
 import { getAppUserId } from '../../utils/profileHelper';
 import { useVocabCollect } from '../../hooks/useVocabCollect';
 import { lookupVocabWords } from '../../services/vocabAPI';
@@ -65,7 +66,7 @@ export default function DailyErrorVocabularyModule() {
     if (pendingRef.current?.theme === theme && pendingRef.current.userId === userId) return;
     const run = { theme, userId };
     pendingRef.current = run;
-    const isCurrent = () => mountedRef.current && pendingRef.current === run && getAppUserId() === userId;
+    const isCurrent = () => mountedRef.current && pendingRef.current === run && !isSessionAborted() && getAppUserId() === userId;
     const startedAt = Date.now();
     const deadline = startedAt + DAILY_PACK_RACE_MS;
     setIsLoading(true);
@@ -77,9 +78,13 @@ export default function DailyErrorVocabularyModule() {
       if (!isCurrent()) throw new Error('请求已取消');
       let pack: Awaited<ReturnType<typeof getTodayDailyPack>> | undefined;
       try {
-        const cached = await withDailyPackRace(getTodayDailyPack(queryInput, userId), Math.max(0, deadline - Date.now()));
+        const cached = await withDailyPackRace(
+          getTodayDailyPack(queryInput, userId),
+          Math.max(0, deadline - Date.now()),
+        );
         if ('result' in cached) pack = cached.result;
       } catch (err) {
+        if (isDailyPackAbortedError(err) || isSessionAborted()) throw err;
         if (!/请求超时|唤醒服务暂时连不上/.test(friendlyDailyPackError(err))) throw err;
       }
       if (!isCurrent()) throw new Error('请求已取消');
@@ -89,6 +94,7 @@ export default function DailyErrorVocabularyModule() {
         try {
           pack = await regenerateDailyPack('flaw', queryInput, userId);
         } catch (err) {
+          if (isDailyPackAbortedError(err) || isSessionAborted()) throw err;
           if (!/请求超时|唤醒服务暂时连不上/.test(friendlyDailyPackError(err))) throw err;
           pack = await getTodayDailyPack(queryInput, userId);
           if (pack.status !== 'generating' && !(pack.status === 'ready' && pack.flawVocab?.length)) {
@@ -96,7 +102,7 @@ export default function DailyErrorVocabularyModule() {
           }
         }
       }
-      if (pack.taskId && getAppUserId() === userId) {
+      if (pack.taskId && getAppUserId() === userId && !isSessionAborted()) {
         addTask({
           id: pack.taskId,
           type: 'daily_pack',
@@ -113,6 +119,7 @@ export default function DailyErrorVocabularyModule() {
         setError(friendlyDailyPackError(pack.errorMessage) || '后台生成未完成，请点击重试');
       }
     }).catch((err) => {
+      if (isDailyPackAbortedError(err) || isSessionAborted()) return;
       if (isCurrent()) setError(friendlyDailyPackError(err) || '获取每日破绽词汇失败，请重试');
     }).finally(() => {
       if (isCurrent()) {
@@ -137,7 +144,9 @@ export default function DailyErrorVocabularyModule() {
 
   useEffect(() => {
     mountedRef.current = true;
-    return () => { mountedRef.current = false; };
+    return () => {
+      mountedRef.current = false;
+    };
   }, []);
 
   useEffect(() => {

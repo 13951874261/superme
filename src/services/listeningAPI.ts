@@ -2,6 +2,7 @@ import { ComparisonResult } from '../types/listening';
 import { transcribeAudioWithWhisper } from './difyAPI';
 import { getInjectedUserCurrentProfile, injectUserProfileAndTime, interceptOutputText } from '../utils/profileHelper';
 import { buildTtsModel, requestTtsSpeech, type TtsSpeechResult } from './ttsAPI';
+import { ASYNC_AI_HEADERS, resolveAsyncAiResponse } from '../utils/aiTaskPoller';
 
 
 /**
@@ -79,7 +80,7 @@ export async function runListeningEngine(userInput: string, standardText: string
   const injected = injectUserProfileAndTime({ theme });
   const response = await fetch('/api/listen/analyze', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: ASYNC_AI_HEADERS,
     body: JSON.stringify({
       userInput,
       standardText,
@@ -88,10 +89,16 @@ export async function runListeningEngine(userInput: string, standardText: string
       userId: 'local-user',
     }),
   });
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok || !data?.success || !data?.result) {
-    const error = data?.error || `比对引擎运行失败 (HTTP ${response.status})`;
-    console.error('[listeningAPI] runListeningEngine HTTP error:', error, data);
+  const data = await resolveAsyncAiResponse<{ success?: boolean; result?: ComparisonResult; error?: string }>(
+    response,
+    { fallbackError: '比对引擎运行失败' },
+  ).catch((err) => {
+    console.error('[listeningAPI] runListeningEngine error:', err);
+    throw err;
+  });
+  if (!data?.success || !data?.result) {
+    const error = data?.error || '比对引擎运行失败';
+    console.error('[listeningAPI] runListeningEngine empty result:', error, data);
     throw new Error(error);
   }
   interceptOutputText(data.result);

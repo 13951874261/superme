@@ -1,6 +1,14 @@
 import React, { useState, useEffect, useCallback, lazy, Suspense } from 'react';
 import LoginPage from './components/LoginPage';
-import { AUTH_REQUIRED_EVENT, consumeInitialSession, logout } from './services/authAPI';
+import {
+  AUTH_REQUIRED_EVENT,
+  abortActiveSessionRequests,
+  consumeInitialSession,
+  logout,
+  resetSessionLifecycle,
+} from './services/authAPI';
+import { invalidateDailyPackCache } from './services/dailyPackAPI';
+import { clearAccountStorageOnLogout } from './utils/accountStorage';
 import {
   getAppUserId,
   readStoredAppUserId,
@@ -21,6 +29,7 @@ export default function App() {
     let cancelled = false;
     void consumeInitialSession().then(async (session) => {
       if (session) {
+        resetSessionLifecycle();
         await initializeAuthenticatedUserSession(session.userId);
         if (cancelled) return;
         setUserId(session.userId);
@@ -67,9 +76,19 @@ export default function App() {
   }, []);
 
   const handleLogout = useCallback(async () => {
-    await logout();
+    const currentUid = getAppUserId() || userId;
+    abortActiveSessionRequests();
+    invalidateDailyPackCache();
+    try {
+      await logout();
+    } catch (err) {
+      resetSessionLifecycle();
+      throw err;
+    }
+    clearAccountStorageOnLogout(currentUid);
+    setUserId('');
     setIsAuthenticated(false);
-  }, []);
+  }, [userId]);
 
   if (isAuthenticated === null) {
     return (
@@ -80,7 +99,16 @@ export default function App() {
   }
 
   if (!isAuthenticated) {
-    return <LoginPage key="login-page" onUnlock={() => setIsAuthenticated(true)} />;
+    return (
+      <LoginPage
+        key="login-page"
+        onUnlock={() => {
+          resetSessionLifecycle();
+          setUserId(getAppUserId());
+          setIsAuthenticated(true);
+        }}
+      />
+    );
   }
 
   return (

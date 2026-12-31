@@ -1,6 +1,7 @@
 const crypto = require('node:crypto');
 const dailyPackService = require('./dailyPackService');
 const { injectSystemDefaults } = require('./englishWorkflowProxy');
+const { runWithResilience } = require('./upstreamAiClient');
 
 const SCENE_TYPES = ['policy', 'report', 'email', 'book'];
 const SCENE_FRAMEWORKS = ['social', 'gov', 'corp'];
@@ -131,12 +132,118 @@ async function generateOne(db, input) {
 }
 
 const inflight = new Map();
+const inflightTasks = new Map();
+
+function buildCacheKey(parts) {
+  return [parts.userId, parts.packDate, parts.theme, parts.sceneType, parts.sceneFramework].join('\u001f');
+}
+
+function getOrEnqueue(db, input) {
+  const parts = normalize(input);
+  validate(parts);
+  const cached = get(db, parts);
+  if (cached.status === 'ready') return cached;
+
+  const key = buildCacheKey(parts);
+  const existing = inflightTasks.get(key);
+  if (existing) {
+    return {
+      success: true,
+      status: 'generating',
+      body: null,
+      quality: null,
+      error: null,
+      packDate: parts.packDate,
+      taskId: existing.taskId,
+      accepted: true,
+    };
+  }
+
+  const queue = input.taskQueue || null;
+  let taskId = crypto.randomUUID();
+  if (queue && typeof queue.createTask === 'function') {
+    const task = queue.createTask(
+      'read_material_generate',
+      `深度阅读素材（${parts.sceneType}/${parts.sceneFramework}）`,
+      {
+        userId: parts.userId,
+        theme: parts.theme,
+        sceneType: parts.sceneType,
+        sceneFramework: parts.sceneFramework,
+      },
+    );
+    taskId = task.id;
+  }
+
+  save(db, parts, { status: 'generating', source: input.source || 'on_demand' });
+
+  const job = (async () => {
+    try {
+      if (queue && typeof queue.updateTask === 'function') {
+        queue.updateTask(taskId, { status: 'running', progress: 15 });
+      }
+      const result = await generateOne(db, {
+        ...input,
+        ...parts,
+        source: input.source || 'on_demand',
+      });
+      if (queue && typeof queue.updateTask === 'function') {
+        if (result.status === 'ready') {
+          queue.updateTask(taskId, {
+            status: 'completed',
+            progress: 100,
+            result: { packDate: parts.packDate, status: 'ready' },
+          });
+        } else {
+          queue.updateTask(taskId, {
+            status: 'failed',
+            progress: 100,
+            error: result.error || 'READ_MATERIAL_GENERATION_FAILED',
+          });
+        }
+      }
+      return result;
+    } catch (error) {
+      save(db, parts, {
+        status: 'failed',
+        error: error.message || String(error),
+        source: input.source || 'on_demand',
+      });
+      if (queue && typeof queue.updateTask === 'function') {
+        queue.updateTask(taskId, {
+          status: 'failed',
+          progress: 100,
+          error: error.message || String(error),
+        });
+      }
+      return null;
+    } finally {
+      if (inflightTasks.get(key)?.taskId === taskId) {
+        inflightTasks.delete(key);
+      }
+    }
+  })();
+
+  inflightTasks.set(key, { taskId, promise: job });
+  job.catch(() => {});
+
+  return {
+    success: true,
+    status: 'generating',
+    body: null,
+    quality: null,
+    error: null,
+    packDate: parts.packDate,
+    taskId,
+    accepted: true,
+  };
+}
 
 async function getOrGenerate(db, input) {
   const parts = normalize(input); validate(parts);
   const cached = get(db, parts);
   if (cached.status === 'ready') return cached;
-  const key = [parts.userId, parts.packDate, parts.theme, parts.sceneType, parts.sceneFramework].join('\u001f');
+  const key = buildCacheKey(parts);
   if (inflight.has(key)) return inflight.get(key);
   const job = generateOne(db, { ...input, ...parts, source: input.source || 'on_demand' })
     .finally(() => inflight.delete(key));
@@ -175,20 +282,31 @@ async function generateWithDify(parts) {
   const timeoutMs = Math.max(1000, Number(process.env.DIFY_READ_MATERIAL_TIMEOUT_MS) || 300000);
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(`${baseUrl}/chat-messages`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        inputs: injectSystemDefaults({ theme: parts.theme, genre: 'reading', cefr_level: 'B2', duration: '15' }),
-        query: buildQuery(parts), response_mode: 'blocking', user: parts.userId,
-      }),
-      signal: controller.signal,
+    return await runWithResilience({
+      channel: 'dify:read_material',
+      pool: 'background',
+      label: '阅读素材生成',
+      fn: async () => {
+        const response = await fetch(`${baseUrl}/chat-messages`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            inputs: injectSystemDefaults({ theme: parts.theme, genre: 'reading', cefr_level: 'B2', duration: '15' }),
+            query: buildQuery(parts), response_mode: 'blocking', user: parts.userId,
+          }),
+          signal: controller.signal,
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          const err = new Error(data.message || data.error || `Dify ${response.status}`);
+          err.statusCode = response.status;
+          throw err;
+        }
+        const text = unpackMaterialText(data.answer || data.message || '');
+        if (!text) throw new Error('empty read material');
+        return text;
+      },
     });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.message || data.error || `Dify ${response.status}`);
-    const text = unpackMaterialText(data.answer || data.message || '');
-    if (!text) throw new Error('empty read material');
-    return text;
   } finally {
     clearTimeout(timer);
   }
@@ -226,4 +344,4 @@ async function runDailyCron(db, { users, generateFn = generateWithDify, cronTick
   return { packDate, users: list.length, results };
 }
 
-module.exports = { SCENE_TYPES, SCENE_FRAMEWORKS, ensureTable, get, getOrGenerate, generateOne, generateAllForUser, generateWithDify, runDailyCron };
+module.exports = { SCENE_TYPES, SCENE_FRAMEWORKS, ensureTable, get, getOrGenerate, getOrEnqueue, generateOne, generateAllForUser, generateWithDify, runDailyCron };

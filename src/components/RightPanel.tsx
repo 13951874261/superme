@@ -38,6 +38,14 @@ function RightPanelComponent({ isOpen, onClose, activeTab, setActiveTab, wordDat
   const [localWordEntry, setLocalWordEntry] = useState<VocabEntry | null>(null);
   const [dictResult, setDictResult] = useState<any>(null);
   const [dictLoading, setDictLoading] = useState(false);
+  // 首次真正打开助手 Tab 后再挂载 Dify iframe，随后保持常驻不随关闭卸载
+  const [hasOpenedAssistant, setHasOpenedAssistant] = useState(false);
+
+  useEffect(() => {
+    if (isOpen && activeTab === 'assistant') {
+      setHasOpenedAssistant(true);
+    }
+  }, [isOpen, activeTab]);
 
   useEffect(() => {
     const handleVocabUpdate = async () => {
@@ -323,7 +331,7 @@ function RightPanelComponent({ isOpen, onClose, activeTab, setActiveTab, wordDat
                 activeTab === 'assistant' ? '' : 'invisible pointer-events-none absolute inset-0'
               }`}
             >
-              <DifyAssistantFrame refreshKey={profile} />
+              {hasOpenedAssistant && <DifyAssistantFrame refreshKey={profile} />}
             </div>
             {activeTab === 'context' && (
               <div className="w-full h-full overflow-y-auto p-5 space-y-6">

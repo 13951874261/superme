@@ -1,5 +1,10 @@
+const { assertDifyWorkflowSucceeded } = require('./difyResponseGuard');
+const { runWithResilience, createHttpStatusError } = require('./upstreamAiClient');
+
 function extractJsonFromString(raw) {
-  const rawStr = String(raw ?? '').trim();
+  let rawStr = String(raw ?? '').trim();
+  rawStr = rawStr.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  rawStr = rawStr.replace(/<reasoning>[\s\S]*?<\/reasoning>/gi, '').trim();
   const jsonBlockMatch = rawStr.match(/```json\s*([\s\S]*?)\s*```/i);
   if (jsonBlockMatch && jsonBlockMatch[1]) {
     return jsonBlockMatch[1].trim();
@@ -126,27 +131,39 @@ async function runDifyWorkflow({ apiKey, baseUrl, inputs, userId }) {
   if (!apiKey) {
     const err = new Error('后端未配置对应 Dify 密钥');
     err.statusCode = 503;
+    err.errorCode = 'DIFY_KEY_MISSING';
     throw err;
   }
-  const response = await fetch(`${baseUrl}/workflows/run`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json'
+  return runWithResilience({
+    channel: 'dify:insight_speak',
+    pool: 'realtime',
+    label: '评估工作流',
+    fn: async () => {
+      const response = await fetch(`${baseUrl}/workflows/run`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          inputs,
+          response_mode: 'blocking',
+          user: userId
+        })
+      });
+      if (!response.ok) {
+        const errText = await response.text();
+        if (response.status === 429 || response.status >= 500 || response.status === 401 || response.status === 403) {
+          throw createHttpStatusError(response.status, errText, '评估工作流');
+        }
+        const err = new Error(`Dify 请求失败: ${response.status} - ${errText}`);
+        err.statusCode = response.status;
+        throw err;
+      }
+      const data = await response.json();
+      return assertDifyWorkflowSucceeded(data, '评估工作流');
     },
-    body: JSON.stringify({
-      inputs,
-      response_mode: 'blocking',
-      user: userId
-    })
   });
-  if (!response.ok) {
-    const errText = await response.text();
-    const err = new Error(`Dify 请求失败: ${response.status} - ${errText}`);
-    err.statusCode = response.status;
-    throw err;
-  }
-  return response.json();
 }
 
 function resolveInsightGenApiKey(env) {
@@ -200,7 +217,8 @@ async function runInsightScenarioWorkflow({ apiKey, baseUrl, inputs, userId }) {
     err.statusCode = response.status;
     throw err;
   }
-  return response.json();
+  const data = await response.json();
+  return assertDifyWorkflowSucceeded(data, '评估工作流');
 }
 
 async function runDifyCompletion({ apiKey, baseUrl, inputs, userId, query = '' }) {
@@ -228,7 +246,8 @@ async function runDifyCompletion({ apiKey, baseUrl, inputs, userId, query = '' }
     err.statusCode = response.status;
     throw err;
   }
-  return response.json();
+  const data = await response.json();
+  return assertDifyWorkflowSucceeded(data, '评估工作流');
 }
 
 function buildCritiqueChatPrompt({ query, evalSnapshot = {}, messages = [] }) {

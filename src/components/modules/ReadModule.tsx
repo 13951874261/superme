@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { learnGet, learnSet } from '../../utils/learnLocal';
 import { 
   BookOpen, FileText, BarChart3, Mail, LibraryBig, Loader2, Sparkles,
@@ -90,6 +90,9 @@ export default function ReadModule() {
   const [showBelowStandardConfirm, setShowBelowStandardConfirm] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [isPushLoading, setIsPushLoading] = useState(false);
+  const [isPushGenerating, setIsPushGenerating] = useState(false);
+  const [pushStatusNotice, setPushStatusNotice] = useState('');
+  const pushPollAbortRef = useRef<AbortController | null>(null);
   const [result, setResult] = useState<CognitivePenetrationResult | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
   const [isShaking, setIsShaking] = useState(false);
@@ -154,9 +157,82 @@ export default function ReadModule() {
     }
   };
 
-  // 1. 动态生成并置入今日素材（最多自动尝试 3 次：初试 + 重试 2 次）
+  // 卸载或切换板块/场景框架时取消在途轮询
+  useEffect(() => {
+    pushPollAbortRef.current?.abort();
+    pushPollAbortRef.current = null;
+    setIsPushGenerating(false);
+    setPushStatusNotice('');
+    return () => {
+      pushPollAbortRef.current?.abort();
+      pushPollAbortRef.current = null;
+    };
+  }, [activeTab, sceneFramework]);
+
+  const applyReadyPushBody = (body: string) => {
+    const quality = evaluateReadPushQuality(body);
+    setInputText(body);
+    setPushCharCount(quality.charCount);
+    setPushQuality(quality.quality);
+    setPushQualityResult(quality);
+    setIsPushGenerating(false);
+    setPushStatusNotice('');
+  };
+
+  const pollPushMaterialUntilReady = async (
+    theme: string,
+    targetTab: CognitivePenetrationInput['scene_type'],
+    targetFramework: 'social' | 'gov' | 'corp',
+    signal: AbortSignal,
+  ) => {
+    const maxPolls = 48; // 约 120s
+    for (let i = 0; i < maxPolls; i += 1) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 2500);
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      });
+      if (signal.aborted) return;
+      try {
+        const polled = await fetchPregeneratedReadMaterial(theme, targetTab, targetFramework, {
+          checkOnly: true,
+          signal,
+        });
+        if (signal.aborted) return;
+        if (polled?.status === 'ready' && polled.body) {
+          applyReadyPushBody(polled.body);
+          return;
+        }
+        if (polled?.status === 'failed') {
+          setIsPushGenerating(false);
+          setPushStatusNotice('');
+          setErrorMsg(polled.error || '今日深度素材生成失败，请点击重试或手动录入');
+          setTimeout(() => setErrorMsg(''), 5000);
+          return;
+        }
+      } catch (err: any) {
+        if (signal.aborted) return;
+        console.warn('[ReadModule] poll material-cache error:', err);
+      }
+    }
+    if (!signal.aborted) {
+      setIsPushGenerating(false);
+      setPushStatusNotice('后台仍在生成中，请稍后再次点击“每日 AI 素材推送”查看结果');
+    }
+  };
+
+  // 1. 优先命中今日预生成缓存；未就绪则异步入队并轮询，禁止静默循环锤击上游接口
   const handleLoadDailyPush = async () => {
+    pushPollAbortRef.current?.abort();
+    const controller = new AbortController();
+    pushPollAbortRef.current = controller;
+
     setIsPushLoading(true);
+    setIsPushGenerating(false);
+    setPushStatusNotice('');
     setErrorMsg('');
     setResult(null);
     setIsReversalTriggered(false);
@@ -170,42 +246,40 @@ export default function ReadModule() {
 
     try {
       const theme = await fetchUserTheme().catch(() => '');
-      const cached = theme
-        ? await fetchPregeneratedReadMaterial(theme, activeTab, sceneFramework).catch(() => null)
-        : null;
-      if (cached?.status === 'ready' && cached.body) {
-        const quality = evaluateReadPushQuality(cached.body);
-        setInputText(cached.body);
-        setPushCharCount(quality.charCount);
-        setPushQuality(quality.quality);
-        setPushQualityResult(quality);
+      if (controller.signal.aborted) return;
+
+      if (theme) {
+        const cached = await fetchPregeneratedReadMaterial(theme, activeTab, sceneFramework, {
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+
+        if (cached?.status === 'ready' && cached.body) {
+          applyReadyPushBody(cached.body);
+          return;
+        }
+        if (cached?.status === 'generating') {
+          setIsPushGenerating(true);
+          setPushStatusNotice('今日 AI 深度素材正在后台生成中，完成后将自动填入（也可先手动粘贴素材）');
+          void pollPushMaterialUntilReady(theme, activeTab, sceneFramework, controller.signal);
+          return;
+        }
+        if (cached?.status === 'failed') {
+          setErrorMsg(cached.error || '今日深度素材生成失败，请点击重试或手动录入');
+          setTimeout(() => setErrorMsg(''), 5000);
+          return;
+        }
+        setErrorMsg('动态素材暂未就绪，请稍后重试或手动录入');
+        setTimeout(() => setErrorMsg(''), 4000);
         return;
       }
 
-      let finalCandidateText = '';
-      let finalCandidateQuality: ReadPushQualityResult | null = null;
-      const maxAttempts = 3;
-
-      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        // 每次生成均不传 conversationId，开启独立新会话
-        const text = await generateReadMaterial(activeTab, sceneFramework);
-        const q = evaluateReadPushQuality(text);
-        finalCandidateText = text;
-        finalCandidateQuality = q;
-
-        // 任一次达到合格标准即立即采纳并停止重试
-        if (q.quality === 'ok') {
-          break;
-        }
-      }
-
-      if (finalCandidateQuality) {
-        setInputText(finalCandidateText);
-        setPushCharCount(finalCandidateQuality.charCount);
-        setPushQuality(finalCandidateQuality.quality);
-        setPushQualityResult(finalCandidateQuality);
-      }
+      // 仅当用户尚未设置主题（无法构建缓存键）时执行单次兜底生成
+      const text = await generateReadMaterial(activeTab, sceneFramework);
+      if (controller.signal.aborted) return;
+      applyReadyPushBody(text);
     } catch (err: any) {
+      if (controller.signal.aborted) return;
       console.error(err);
       setErrorMsg('动态素材加载失败，请手动录入');
       setPushQuality(null);
@@ -861,11 +935,20 @@ export default function ReadModule() {
                   disabled={isPushLoading || isLoading}
                   className="flex items-center gap-1.5 px-4 py-2 rounded-xl font-black text-[10px] tracking-widest uppercase border border-[#FF5722]/20 hover:border-[#FF5722] hover:bg-[#FF5722]/5 hover:shadow-[0_4px_12px_rgba(255,87,34,0.15)] text-[#FF5722] transition-all relative overflow-hidden active:scale-95 disabled:opacity-50 disabled:pointer-events-none cursor-pointer"
                 >
-                  {isPushLoading ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3 animate-pulse" />}
-                  每日 AI 素材推送
+                  {isPushLoading || isPushGenerating ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3 animate-pulse" />}
+                  {isPushGenerating ? '后台生成中...' : '每日 AI 素材推送'}
                 </button>
               )}
             </div>
+            {pushStatusNotice && (
+              <div
+                role="status"
+                className="mb-3 rounded-xl border border-orange-200 bg-orange-50 px-3 py-2 text-[11px] font-bold text-orange-800 flex items-center gap-2"
+              >
+                {isPushGenerating && <Loader2 className="w-3.5 h-3.5 animate-spin text-[#FF5722] shrink-0" />}
+                <span>{pushStatusNotice}</span>
+              </div>
+            )}
             <textarea 
               rows={4} 
               value={inputText}

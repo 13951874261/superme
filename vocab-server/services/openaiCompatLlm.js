@@ -1,5 +1,6 @@
 const http = require('http');
 const https = require('https');
+const { runWithResilience } = require('./upstreamAiClient');
 
 const DEFAULT_LLM_URL = 'http://192.210.136.140:20128/v1/chat/completions';
 const DEFAULT_LLM_KEY = '';
@@ -102,7 +103,12 @@ function postOnce(url, apiKey, bodyObj, timeoutMs) {
       res.on('end', () => {
         const raw = Buffer.concat(chunks).toString('utf8');
         if (res.statusCode < 200 || res.statusCode >= 300) {
-          reject(new Error(`LLM HTTP ${res.statusCode}: ${raw.slice(0, 200)}`));
+          const err = new Error(`LLM HTTP ${res.statusCode}: ${raw.slice(0, 200)}`);
+          err.statusCode = res.statusCode;
+          err.errorCode = res.statusCode === 401
+            ? 'LLM_UPSTREAM_UNAUTHORIZED'
+            : (res.statusCode === 429 || res.statusCode >= 500 ? 'LLM_UPSTREAM_OVERLOAD' : 'LLM_UPSTREAM_ERROR');
+          reject(err);
           return;
         }
         try {
@@ -113,7 +119,11 @@ function postOnce(url, apiKey, bodyObj, timeoutMs) {
       });
     });
 
-    req.setTimeout(timeoutMs, () => req.destroy(new Error('LLM timeout')));
+    req.setTimeout(timeoutMs, () => {
+      const err = new Error('LLM timeout');
+      err.code = 'ETIMEDOUT';
+      req.destroy(err);
+    });
     req.on('error', reject);
     req.write(payload);
     req.end();
@@ -127,25 +137,40 @@ async function chatCompletions({
   apiKey,
   models,
   url,
+  pool = 'realtime',
+  channel = 'llm',
 } = {}) {
   const targetUrl = url || getLlmUrl();
   const key = getLlmKey(apiKey);
-  const list = models && models.length ? models : getLlmModels();
-  let lastErr;
-  for (const model of list) {
-    try {
-      return await postOnce(targetUrl, key, {
-        model,
-        messages,
-        temperature,
-        stream: false,
-      }, timeoutMs);
-    } catch (err) {
-      lastErr = err;
-      console.warn(`[LLM] model ${model} failed:`, err.message);
-    }
+  if (!isUsableLlmKey(key)) {
+    const err = new Error('Server missing valid LLM API key');
+    err.statusCode = 503;
+    err.errorCode = 'LLM_CONFIG_INVALID';
+    throw err;
   }
-  throw lastErr || new Error('All LLM models failed');
+  const list = models && models.length ? models : getLlmModels();
+  return runWithResilience({
+    channel,
+    pool,
+    label: 'LLM',
+    fn: async () => {
+      let lastErr;
+      for (const model of list) {
+        try {
+          return await postOnce(targetUrl, key, {
+            model,
+            messages,
+            temperature,
+            stream: false,
+          }, timeoutMs);
+        } catch (err) {
+          lastErr = err;
+          console.warn(`[LLM] model ${model} failed:`, err.message);
+        }
+      }
+      throw lastErr || new Error('All LLM models failed');
+    },
+  });
 }
 
 module.exports = {
@@ -155,6 +180,7 @@ module.exports = {
   getLlmUrl,
   getLlmKey,
   getLlmModels,
+  isUsableLlmKey,
   DEFAULT_LLM_URL,
   DEFAULT_LLM_KEY,
   DEFAULT_LLM_MODELS,

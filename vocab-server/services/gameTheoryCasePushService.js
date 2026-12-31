@@ -6,6 +6,7 @@ const {
 } = require('./gtCaseQuality');
 const { evaluateGameTheoryCaseHardness } = require('./moduleHardnessQuality');
 const { loadInjectedKnowledgeSafe } = require('./gameTheoryKnowledge');
+const { runWithResilience } = require('./upstreamAiClient');
 
 const FALLBACK_CASES = [
   {
@@ -164,37 +165,49 @@ async function generateWithDify({
   const doFetch = fetchImpl || fetch;
   const controller = new AbortController();
   const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  if (timer) timer.unref?.();
   try {
-    const response = await doFetch(`${String(baseUrl || '').replace(/\/$/, '')}/workflows/run`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-      signal: controller.signal,
-      body: JSON.stringify({
-        inputs: {
-          scene_type: env || 'corp_clash',
-          game_model: gameModel || '',
-          avoid_topics: (avoidTopics || []).join(', '),
-          existing_cases: existingCases || '',
-          user_profile: userProfile || '',
-          generation_request:
-            '生成一个与数据库已存案例完全不重复的高管斗争深度案例。' +
-            `【硬性要求】1. background 去空白必须≥${GT_CASE_BG_MIN}字，必须出现至少三方具名或具体职级角色（如董事长/CEO/投资人/VP/总监/法务等）；` +
-            '2. 必须包含明确的会议场合或时限压力（如周五闭门会/今晚截止/会前对账等）；' +
-            '3. 严禁出现“高度重视、统筹兼顾、战略定力、深刻理解”等假大空公文套话；' +
-            '4. incomplete_info 必须≥20字，交代关键信息盲区；' +
-            '5. decision_point 必须≥20字，设置选边即伤、进退两难的尖锐决策点，直接停在抉择时刻。'
-        },
-        response_mode: 'blocking',
-        user: 'game-theory-case-generator'
-      })
+    return await runWithResilience({
+      channel: 'dify:case_push',
+      pool: 'background',
+      label: '案例推送生成',
+      fn: async () => {
+        const response = await doFetch(`${String(baseUrl || '').replace(/\/$/, '')}/workflows/run`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            inputs: {
+              scene_type: env || 'corp_clash',
+              game_model: gameModel || '',
+              avoid_topics: (avoidTopics || []).join(', '),
+              existing_cases: existingCases || '',
+              user_profile: userProfile || '',
+              generation_request:
+                '生成一个与数据库已存案例完全不重复的高管斗争深度案例。' +
+                `【硬性要求】1. background 去空白必须≥${GT_CASE_BG_MIN}字，必须出现至少三方具名或具体职级角色（如董事长/CEO/投资人/VP/总监/法务等）；` +
+                '2. 必须包含明确的会议场合或时限压力（如周五闭门会/今晚截止/会前对账等）；' +
+                '3. 严禁出现“高度重视、统筹兼顾、战略定力、深刻理解”等假大空公文套话；' +
+                '4. incomplete_info 必须≥20字，交代关键信息盲区；' +
+                '5. decision_point 必须≥20字，设置选边即伤、进退两难的尖锐决策点，直接停在抉择时刻。'
+            },
+            response_mode: 'blocking',
+            user: 'game-theory-case-generator'
+          })
+        });
+        if (!response.ok) {
+          const err = new Error(`Dify HTTP ${response.status}`);
+          err.statusCode = response.status;
+          throw err;
+        }
+        const payload = await response.json();
+        const output = payload?.data?.outputs?.case_json
+          ?? payload?.data?.outputs?.text
+          ?? payload?.data?.outputs?.result;
+        const parsed = parseCase(output);
+        return isValidCase(parsed) ? normalizeCase(parsed, env) : null;
+      },
     });
-    if (!response.ok) throw new Error(`Dify HTTP ${response.status}`);
-    const payload = await response.json();
-    const output = payload?.data?.outputs?.case_json
-      ?? payload?.data?.outputs?.text
-      ?? payload?.data?.outputs?.result;
-    const parsed = parseCase(output);
-    return isValidCase(parsed) ? normalizeCase(parsed, env) : null;
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -244,8 +257,12 @@ function pickFallback(env, excludeIds = []) {
   return pool[0] || FALLBACK_CASES.find((item) => item.env === env) || FALLBACK_CASES[0];
 }
 
-function pickFromDb(db, env, excludeIds = []) {
-  if (!db || typeof db.prepare !== 'function') return null;
+function isEligibleDbCase(row) {
+  return Boolean(row && isValidCase(row) && evaluateCasePushQuality(row).quality === 'ok');
+}
+
+function queryDbCandidates(db, env, excludeIds = []) {
+  if (!db || typeof db.prepare !== 'function') return [];
   const excluded = (excludeIds || []).filter(Boolean);
   let sql = 'SELECT * FROM game_theory_cases WHERE env = ?';
   const params = [env];
@@ -253,9 +270,28 @@ function pickFromDb(db, env, excludeIds = []) {
     sql += ` AND id NOT IN (${excluded.map(() => '?').join(',')})`;
     params.push(...excluded);
   }
-  sql += ' ORDER BY RANDOM() LIMIT 1';
-  const row = db.prepare(sql).get(...params);
-  return row || null;
+  sql += ' ORDER BY RANDOM()';
+  const stmt = db.prepare(sql);
+  if (typeof stmt.all === 'function') {
+    const rows = stmt.all(...params);
+    if (Array.isArray(rows) && rows.length > 0) {
+      return rows.filter(isEligibleDbCase);
+    }
+  }
+  if (typeof stmt.get === 'function') {
+    const row = stmt.get(...params);
+    return isEligibleDbCase(row) ? [row] : [];
+  }
+  return [];
+}
+
+function pickFromDb(db, env, excludeIds = []) {
+  const candidates = queryDbCandidates(db, env, excludeIds);
+  return candidates[0] || null;
+}
+
+function countEligibleDbCases(db, env, excludeIds = []) {
+  return queryDbCandidates(db, env, excludeIds).length;
 }
 
 function isExcluded(caseItem, excludeIds = []) {
@@ -263,8 +299,11 @@ function isExcluded(caseItem, excludeIds = []) {
   return excluded.has(caseItem.id) || excluded.has(caseItem.dedupe_key);
 }
 
-function createService({ db, apiKey, baseUrl, fetchImpl, syncBudgetMs } = {}) {
+function createService({ db, apiKey, baseUrl, fetchImpl, syncBudgetMs, swr } = {}) {
   const inflight = new Map();
+  const swrEnabled = typeof swr === 'boolean'
+    ? swr
+    : (process.env.ENABLE_CASE_PUSH_SWR !== '0' && !fetchImpl);
   const resolvedBudgetMs = typeof syncBudgetMs === 'number'
     ? syncBudgetMs
     : (fetchImpl ? 0 : Number(process.env.PUSH_SYNC_BUDGET_MS || 2500));
@@ -287,7 +326,17 @@ function createService({ db, apiKey, baseUrl, fetchImpl, syncBudgetMs } = {}) {
       return null;
     }
 
-    if (generated && injected && injected.isDeepened) {
+    if (!generated) {
+      return null;
+    }
+
+    const qualityCheck = evaluateCasePushQuality(generated);
+    if (qualityCheck.quality !== 'ok') {
+      console.warn('[Game Theory Case Push] generated case rejected by quality gate:', qualityCheck.quality_note);
+      return null;
+    }
+
+    if (injected && injected.isDeepened) {
       const hardness = evaluateGameTheoryCaseHardness(generated, { injectedKnowledge: injected.context });
       if (!hardness.ok) {
         console.warn('[Game Theory Case Push] generated case rejected by hardness gate:', hardness.reason);
@@ -295,7 +344,7 @@ function createService({ db, apiKey, baseUrl, fetchImpl, syncBudgetMs } = {}) {
       }
     }
 
-    if (!generated || conflictsWithCatalog(generated, catalog)) {
+    if (conflictsWithCatalog(generated, catalog)) {
       return null;
     }
     try {
@@ -312,14 +361,33 @@ function createService({ db, apiKey, baseUrl, fetchImpl, syncBudgetMs } = {}) {
       const injected = userId && db ? loadInjectedKnowledgeSafe(db, userId, 'game_theory') : null;
       const inflightKey = `${userId || 'anon'}:${env || 'corp_clash'}`;
 
-      let genPromise = inflight.get(inflightKey);
-      if (!genPromise) {
-        genPromise = runGeneration({ env, excludeIds, userProfile, gameModel, userId, catalog, injected })
-          .finally(() => {
-            if (inflight.get(inflightKey) === genPromise) inflight.delete(inflightKey);
-          });
-        inflight.set(inflightKey, genPromise);
+      const ensureGeneration = () => {
+        let p = inflight.get(inflightKey);
+        if (!p) {
+          p = runGeneration({ env, excludeIds, userProfile, gameModel, userId, catalog, injected })
+            .finally(() => {
+              if (inflight.get(inflightKey) === p) inflight.delete(inflightKey);
+            });
+          inflight.set(inflightKey, p);
+        }
+        return p;
+      };
+
+      if (swrEnabled) {
+        const dbCandidate = pickFromDb(db, env, excludeIds);
+        const source = dbCandidate ? 'cache' : 'fallback';
+        const chosen = dbCandidate || pickFallback(env, excludeIds);
+        const needWarm = !dbCandidate || countEligibleDbCases(db, env, excludeIds) < 5;
+        let warming = false;
+        if (apiKey && needWarm) {
+          const genPromise = ensureGeneration();
+          genPromise.catch(() => {});
+          warming = true;
+        }
+        return withQuality({ ...chosen, source, ...(warming ? { warming: true } : {}) });
       }
+
+      const genPromise = ensureGeneration();
 
       let generated = null;
       let timedOut = false;

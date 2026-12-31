@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, lazy, Suspense } from 'react';
+import React, { useState, useEffect, useCallback, useRef, lazy, Suspense } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import TextHighlighter from './TextHighlighter';
 import { getTodayDateDot } from '../utils/date';
@@ -14,7 +14,6 @@ import { useBiweeklyReviewTrigger } from '../hooks/useBiweeklyReviewTrigger';
 import type { ModuleType } from '../App';
 import {
   loadDifyChatbotEmbed,
-  prepareDifyAssistantIframe,
   refreshDifyChatbotContext,
   rotateEmbedSessionOnPageLoad,
   rotateEmbedSessionOnRouteChange,
@@ -39,43 +38,112 @@ interface AppContentProps {
 
 function AppContent({ currentUserId, onLogout }: AppContentProps) {
   const [isSidebarOpen, setIsSidebarOpen] = useState(() => window.matchMedia('(min-width: 768px)').matches);
+  const [isFocusMode, setIsFocusMode] = useState(false);
+  const sidebarBeforeFocusRef = useRef(isSidebarOpen);
   const [isChatOpen, setIsChatOpen] = useState(false);
 
   const toggleSidebar = useCallback(() => {
     setIsSidebarOpen(prev => !prev);
   }, []);
 
+  const toggleFocusMode = useCallback(() => {
+    setIsFocusMode((prev) => {
+      if (!prev) {
+        sidebarBeforeFocusRef.current = isSidebarOpen;
+        setIsSidebarOpen(false);
+        setIsRightPanelOpen(false);
+        try {
+          void document.documentElement.requestFullscreen?.().catch(() => {});
+        } catch {
+          // 忽略浏览器/无头环境的全屏限制
+        }
+        return true;
+      }
+      setIsSidebarOpen(sidebarBeforeFocusRef.current);
+      try {
+        if (document.fullscreenElement) {
+          void document.exitFullscreen?.().catch(() => {});
+        }
+      } catch {
+        // 忽略退出全屏异常
+      }
+      return false;
+    });
+  }, [isSidebarOpen]);
+
+  useEffect(() => {
+    if (!isFocusMode) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsFocusMode(false);
+        setIsSidebarOpen(sidebarBeforeFocusRef.current);
+        try {
+          if (document.fullscreenElement) {
+            void document.exitFullscreen?.().catch(() => {});
+          }
+        } catch {
+          // ignore
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isFocusMode]);
+
+  const chatbotOpenTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const clearChatbotOpenTimer = useCallback(() => {
+    if (chatbotOpenTimerRef.current !== null) {
+      clearInterval(chatbotOpenTimerRef.current);
+      chatbotOpenTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => clearChatbotOpenTimer(), [clearChatbotOpenTimer]);
+
   const toggleChatbot = useCallback(() => {
     setIsChatOpen(prev => {
       const nextState = !prev;
-      if (!prev) {
-        loadDifyChatbotEmbed();
-        void loadUserProfileFromServer().then(() => refreshDifyChatbotContext());
-      }
-      const dify = window.difyChatbot;
-      if (dify) {
-        if (prev) {
-          if (typeof dify.close === 'function') {
-            dify.close();
-          } else {
-            document.getElementById('dify-chatbot-bubble-button')?.click();
-          }
-        } else {
-          if (typeof dify.open === 'function') {
-            dify.open();
-          } else {
-            document.getElementById('dify-chatbot-bubble-button')?.click();
-          }
+      clearChatbotOpenTimer();
+
+      const openDifyWidget = (): boolean => {
+        const dify = window.difyChatbot;
+        if (dify && typeof dify.open === 'function') {
+          dify.open();
+          return true;
         }
-      } else {
         const bubbleBtn = document.getElementById('dify-chatbot-bubble-button');
         if (bubbleBtn) {
           bubbleBtn.click();
+          return true;
+        }
+        return false;
+      };
+
+      if (!prev) {
+        loadDifyChatbotEmbed();
+        void loadUserProfileFromServer().then(() => refreshDifyChatbotContext());
+        if (!openDifyWidget()) {
+          // 首次按需加载脚本后短时轮询就绪即自动展开，避免用户点两下
+          let attempts = 0;
+          chatbotOpenTimerRef.current = setInterval(() => {
+            attempts += 1;
+            if (openDifyWidget() || attempts >= 20) {
+              clearChatbotOpenTimer();
+            }
+          }, 150);
+        }
+      } else {
+        const dify = window.difyChatbot;
+        if (dify && typeof dify.close === 'function') {
+          dify.close();
+        } else {
+          document.getElementById('dify-chatbot-bubble-button')?.click();
         }
       }
       return nextState;
     });
-  }, []);
+  }, [clearChatbotOpenTimer]);
 
   const [selectedDate, setSelectedDate] = useState(getTodayDateDot());
   const [activeModule, setActiveModule] = useState<ModuleType>('english');
@@ -95,16 +163,6 @@ function AppContent({ currentUserId, onLogout }: AppContentProps) {
 
   useEffect(() => {
     rotateEmbedSessionOnPageLoad();
-    void prepareDifyAssistantIframe();
-
-    let idleId: number | undefined;
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    const runEmbed = () => loadDifyChatbotEmbed();
-    if (typeof requestIdleCallback === 'function') {
-      idleId = requestIdleCallback(runEmbed, { timeout: 1500 });
-    } else {
-      timeoutId = setTimeout(runEmbed, 500);
-    }
 
     const onVisible = () => {
       if (document.visibilityState === 'visible' && isProfileStale()) {
@@ -113,10 +171,6 @@ function AppContent({ currentUserId, onLogout }: AppContentProps) {
     };
     document.addEventListener('visibilitychange', onVisible);
     return () => {
-      if (idleId !== undefined && typeof cancelIdleCallback === 'function') {
-        cancelIdleCallback(idleId);
-      }
-      if (timeoutId !== undefined) clearTimeout(timeoutId);
       document.removeEventListener('visibilitychange', onVisible);
     };
   }, []);
@@ -299,6 +353,8 @@ function AppContent({ currentUserId, onLogout }: AppContentProps) {
           setActiveModule={setActiveModule}
           isLocked={isLocked}
           onLockTrigger={handleLockTrigger}
+          isFocusMode={isFocusMode}
+          onToggleFocusMode={toggleFocusMode}
         />
       </div>
 

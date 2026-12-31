@@ -69,12 +69,22 @@ async function checkAudioFileExists(url: string): Promise<boolean> {
   }
 }
 
+export function resolveSentenceVoiceCode(sentence: string, defaultVoiceCode: string): string {
+  return /[\u4e00-\u9fa5]/.test(sentence) && !/[a-zA-Z]/.test(sentence)
+    ? 'zh-CN-XiaoxiaoNeural'
+    : defaultVoiceCode;
+}
+
+export function isEmptyTtsResponse(resJson: { success?: boolean; audioId?: string | null; audioUrl?: string | null }): boolean {
+  return Boolean(resJson?.success) && resJson.audioId === 'empty';
+}
+
 async function resolveTtsAudioUrl(
   text: string,
   model: string,
   cacheKey: string,
   forceRefresh = false
-): Promise<string> {
+): Promise<string | null> {
   if (!forceRefresh) {
     const cached = audioCache.get(cacheKey);
     if (cached && await checkAudioFileExists(cached)) {
@@ -86,6 +96,9 @@ async function resolveTtsAudioUrl(
   }
 
   const resJson = await requestTtsSpeech(text, { model });
+  if (isEmptyTtsResponse(resJson)) {
+    return null;
+  }
   if (!resJson.success || !resJson.audioUrl) {
     throw new Error('Invalid TTS response');
   }
@@ -102,7 +115,6 @@ async function resolveTtsAudioUrl(
 // 流式句子队列播放器：实现“边听边预加载”极速体验
 async function playSentenceQueue(sentences: string[], rate: number, content: string) {
   const voiceCode = getGlobalVoiceId();
-  const model = buildTtsModel(voiceCode);
   const myQueue = {
     sentences,
     index: 0,
@@ -111,10 +123,14 @@ async function playSentenceQueue(sentences: string[], rate: number, content: str
   };
   activeQueue = myQueue;
 
-  const fetchAudioForSentence = async (idx: number, forceRefresh = false): Promise<HTMLAudioElement> => {
+  const modelForSentence = (sText: string) => buildTtsModel(resolveSentenceVoiceCode(sText, voiceCode));
+
+  const fetchAudioForSentence = async (idx: number, forceRefresh = false): Promise<HTMLAudioElement | null> => {
     const sText = sentences[idx];
-    const cacheKey = `${model}_${sText}`;
-    const audioUrl = await resolveTtsAudioUrl(sText, model, cacheKey, forceRefresh);
+    const sentenceModel = modelForSentence(sText);
+    const cacheKey = `${sentenceModel}_${sText}`;
+    const audioUrl = await resolveTtsAudioUrl(sText, sentenceModel, cacheKey, forceRefresh);
+    if (audioUrl === null) return null;
     return new Audio(audioUrl);
   };
 
@@ -132,13 +148,14 @@ async function playSentenceQueue(sentences: string[], rate: number, content: str
 
   for (let i = 0; i < sentences.length; i++) {
     if (myQueue.isCancelled) return;
+    const sentenceModel = modelForSentence(sentences[i]);
+    const cacheKey = `${sentenceModel}_${sentences[i]}`;
 
     try {
       // 预加载后面的句子
       prefetchNext(i);
 
-      const cacheKey = `${model}_${sentences[i]}`;
-      let audio: HTMLAudioElement;
+      let audio: HTMLAudioElement | null;
       try {
         audio = await fetchAudioForSentence(i);
       } catch (fetchErr) {
@@ -146,6 +163,9 @@ async function playSentenceQueue(sentences: string[], rate: number, content: str
         audio = await fetchAudioForSentence(i, true);
       }
       if (myQueue.isCancelled) return;
+      if (audio === null) {
+        continue;
+      }
 
       const globalRateMultiplier = parseFloat(localStorage.getItem('super_agent_global_rate') || '1.0');
       audio.playbackRate = rate * globalRateMultiplier;
@@ -191,7 +211,7 @@ async function playSentenceQueue(sentences: string[], rate: number, content: str
     } catch (err) {
       console.error(`Queue playback failed at sentence ${i}:`, err);
       dispatchTtsError(content);
-      audioCache.delete(`${model}_${sentences[i]}`);
+      audioCache.delete(cacheKey);
       // 降级：剩余未读部分使用浏览器原生合成器一次性播放
       if ('speechSynthesis' in window) {
         const remainingText = sentences.slice(i).join(' ');
@@ -288,12 +308,13 @@ export async function speakEnglish(text: unknown, rate = 1.0, roleType?: 'ally' 
     dispatchTtsState(content, 'loading');
     
     try {
-      let audioUrl: string;
+      let audioUrl: string | null;
       try {
         audioUrl = await resolveTtsAudioUrl(content, model, cacheKey);
       } catch (fetchErr) {
         audioUrl = await resolveTtsAudioUrl(content, model, cacheKey, true);
       }
+      if (audioUrl === null) return true;
       const audio = new Audio(audioUrl);
 
       const globalRateMultiplier = parseFloat(localStorage.getItem('super_agent_global_rate') || '1.0');

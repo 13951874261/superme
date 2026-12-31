@@ -7,6 +7,7 @@ import { VOICE_OPTIONS } from '../config/voices';
 import { speakEnglish } from './SpeakButton';
 import { useTask } from './TaskContext';
 import { TASK_CENTER_PULSE_EVENT } from '../utils/backgroundHandoff';
+import { playClick } from '../utils/soundEffects';
 import { AnchoredPopover } from './overlays/AnchoredOverlayHost';
 import {
   CAREER_CHANGED_EVENT,
@@ -18,7 +19,12 @@ gsap.registerPlugin(useGSAP);
 
 const PREVIEW_TEXT_PREFIX = 'Hi! I am ';
 
-function HeaderComponent() {
+interface HeaderProps {
+  isFocusMode?: boolean;
+  onToggleFocusMode?: () => void;
+}
+
+function HeaderComponent({ isFocusMode = false, onToggleFocusMode }: HeaderProps) {
 
   const [selectedVoice, setSelectedVoice] = useState<string>(() => {
     return localStorage.getItem('super_agent_default_voice') || 'en-GB-LibbyNeural';
@@ -154,12 +160,24 @@ function HeaderComponent() {
         {/* 2. 中间：微操作台 */}
         <div className="col-span-12 @[1060px]:col-span-6 flex items-center justify-center gap-2 @[1060px]:gap-3 flex-wrap @[1060px]:flex-nowrap">
           {/* 专注模式 */}
-          <button className="h-8 px-3 rounded-full border border-slate-100 bg-white shadow-sm hover:shadow-md transition-all flex items-center gap-2 text-xs font-medium text-slate-600 whitespace-nowrap flex-shrink-0">
+          <button
+            type="button"
+            aria-pressed={isFocusMode}
+            onClick={() => {
+              playClick();
+              onToggleFocusMode?.();
+            }}
+            className={`h-8 px-3 rounded-full border shadow-sm hover:shadow-md transition-all flex items-center gap-2 text-xs font-medium whitespace-nowrap flex-shrink-0 cursor-pointer ${
+              isFocusMode
+                ? 'border-orange-300 bg-orange-50 text-orange-700'
+                : 'border-slate-100 bg-white text-slate-600'
+            }`}
+          >
             <span className="relative flex h-2 w-2">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-orange-400 opacity-75"></span>
-              <span className="relative inline-flex rounded-full h-2 w-2 bg-orange-500"></span>
+              <span className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-75 ${isFocusMode ? 'bg-orange-500' : 'bg-orange-400'}`}></span>
+              <span className={`relative inline-flex rounded-full h-2 w-2 ${isFocusMode ? 'bg-orange-600' : 'bg-orange-500'}`}></span>
             </span>
-            沉浸式专注模式
+            {isFocusMode ? '退出专注模式' : '沉浸式专注模式'}
           </button>
 
           {/* 全局声线 (Voice Center) */}

@@ -365,6 +365,18 @@ try {
   db.prepare('ALTER TABLE dict_query_log ADD COLUMN user_id TEXT').run();
   console.log('Migration: Added user_id column to dict_query_log table.');
 } catch (e) {}
+try {
+  db.prepare('CREATE INDEX IF NOT EXISTS idx_dict_query_log_lookup ON dict_query_log(user_id, dict_type, word COLLATE NOCASE, created_at DESC)').run();
+} catch (e) {}
+db.prepare(`
+  CREATE TABLE IF NOT EXISTS cambridge_entry_cache (
+    word_lower TEXT NOT NULL,
+    edition TEXT NOT NULL,
+    entry_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (word_lower, edition)
+  )
+`).run();
 
 // ?????????????? (????????????????????????????????)
 db.prepare(`CREATE TABLE IF NOT EXISTS materials (id TEXT PRIMARY KEY, title TEXT, created_at INTEGER)`).run();
@@ -645,6 +657,8 @@ const bookFrameworkRunner = createBookJobRunner({ db, jobService: bookJobs, fram
 const authService = createAuthService(db);
 app.use('/api/auth', createAuthRouter({ auth: authService, production: isProd }));
 app.use('/api', requireAuth(authService), bindAuthenticatedUser);
+// 租户上下文：此后请求内创建的后台任务自动归属当前账号（见 taskQueue.createTask）。
+app.use('/api', (req, _res, next) => require('./services/taskQueue').runWithTenant(req.auth?.userId, next));
 app.use('/api/temp_audio', express.static(tempAudioDir, { setHeaders: (res) => res.setHeader('Content-Type', 'audio/mpeg') }));
 function requireOwnedUserSubdir(req, res, next) {
   let decodedPath = '';
@@ -771,7 +785,11 @@ const aestheticsPush = aestheticsPushService.createService({
 });
 const { createReadPenetrationAnalyzer } = require('./services/readPenetrationProxy');
 const { createWorkflowRunner, createWorkflowUploader } = require('./services/englishWorkflowProxy');
-const { analyzeListening } = require('./services/listenAnalysisService');
+const {
+  analyzeListening,
+  getCacheKey: getListenCacheKey,
+  getFromCache: getListenFromCache,
+} = require('./services/listenAnalysisService');
 const { normalizePrototypeArchive, isTestFixturePrototypeName, filterVisiblePrototypes } = require('./services/prototypeArchiveGuard');
 const { initGameTheorySessionTables, createGameTheorySessionService } = require('./services/gameTheorySessionService');
 initGameTheorySessionTables(db);
@@ -2586,48 +2604,13 @@ function sanitizeListenMaterialScript(raw) {
 /** 从 Dify chat-messages SSE 流中收集完整 answer；sanitize=false 时保留 VOCAB_JSON 段 */
 async function collectDifyStreamingAnswer(wfResponse, { sanitize = true, idleTimeoutMs, longArticle = false } = {}) {
   const { readWithIdleTimeout, resolveDifyStreamIdleTimeout } = require('./services/streamIdleTimeout');
+  const { createDifyStreamAnswerCollector } = require('./services/difyResponseGuard');
   const idleMs = resolveDifyStreamIdleTimeout({ idleTimeoutMs, longArticle });
-  let finalAnswer = '';
+  const collector = createDifyStreamAnswerCollector({ mergeAnswer: mergeStreamAnswer });
   const decoder = new TextDecoder();
   let buffer = '';
 
-  const processLine = (line) => {
-    if (!line.startsWith('data: ')) return;
-    const dataStr = line.slice(6).trim();
-    if (dataStr === '[DONE]') return;
-    try {
-      const parsed = JSON.parse(dataStr);
-      const event = parsed.event;
-      if (typeof parsed.answer === 'string' && parsed.answer) {
-        finalAnswer = mergeStreamAnswer(finalAnswer, parsed.answer);
-      }
-      if ((event === 'message' || event === 'agent_message') && parsed.answer) {
-        finalAnswer = mergeStreamAnswer(finalAnswer, parsed.answer);
-      }
-      if (event === 'message_end' && parsed.data?.outputs?.answer) {
-        finalAnswer = mergeStreamAnswer(finalAnswer, parsed.data.outputs.answer);
-      }
-      if (event === 'workflow_finished' && parsed.data?.outputs) {
-        const out = parsed.data.outputs;
-        const finished = out.answer ?? out.result ?? out.text ?? out.content ?? out.listening_material_preview;
-        if (typeof finished === 'string' && finished.trim()) {
-          finalAnswer = mergeStreamAnswer(finalAnswer, finished);
-        }
-      }
-      if (event === 'text_chunk' && parsed.data?.text) {
-        finalAnswer = mergeStreamAnswer(finalAnswer, parsed.data.text);
-      }
-      if (!finalAnswer && parsed.data?.outputs) {
-        for (const key of Object.keys(parsed.data.outputs)) {
-          const val = parsed.data.outputs[key];
-          if (typeof val === 'string' && val.trim()) {
-            finalAnswer = mergeStreamAnswer(finalAnswer, val);
-            break;
-          }
-        }
-      }
-    } catch (_) {}
-  };
+  const processLine = (line) => collector.processLine(line);
 
   const parseChunk = (text) => {
     buffer += text;
@@ -2640,7 +2623,7 @@ async function collectDifyStreamingAnswer(wfResponse, { sanitize = true, idleTim
   };
 
   if (!wfResponse.body) {
-    const trimmed = finalAnswer.trim();
+    const trimmed = collector.finalize();
     return sanitize ? sanitizeListenMaterialScript(trimmed) : trimmed;
   }
 
@@ -2674,7 +2657,7 @@ async function collectDifyStreamingAnswer(wfResponse, { sanitize = true, idleTim
     parseChunk(decoder.decode(value, { stream: true }));
   }
 
-  const trimmed = finalAnswer.trim();
+  const trimmed = collector.finalize();
   return sanitize ? sanitizeListenMaterialScript(trimmed) : trimmed;
 }
 
@@ -2812,12 +2795,37 @@ app.post('/api/listen/analyze', async (req, res) => {
   if (!String(standardText || '').trim()) {
     return res.status(400).json({ success: false, error: 'standardText is required' });
   }
+  const normalizedInput = String(userInput || '');
+  const normalizedStandard = String(standardText || '');
+  const normalizedTheme = String(theme || '');
+  const cached = getListenFromCache(getListenCacheKey(normalizedInput, normalizedStandard, normalizedTheme));
+  if (cached) {
+    return res.json({ success: true, result: cached, fromCache: true });
+  }
+  const { shouldRunAsyncAiTask, enqueueAiTask } = require('./services/asyncAiTaskRunner');
+  const execute = async () => {
+    const result = await analyzeListening({ userInput: normalizedInput, standardText: normalizedStandard, theme: normalizedTheme }, process.env.LISTEN_LLM_API_KEY || '');
+    return { success: true, result };
+  };
+  if (shouldRunAsyncAiTask(req)) {
+    return enqueueAiTask(req, res, {
+      taskType: 'listen_analyze',
+      taskName: '精听与弦外之音分析',
+      runner: execute,
+      fallbackError: '精听分析服务暂时不可用，请稍后重试',
+    });
+  }
   try {
-    const result = await analyzeListening({ userInput: String(userInput || ''), standardText: String(standardText || ''), theme: String(theme || '') }, process.env.LISTEN_LLM_API_KEY || '');
-    return res.json({ success: true, result });
+    return res.json(await execute());
   } catch (error) {
+    const { sanitizeUpstreamErrorMessage } = require('./services/difyResponseGuard');
     console.error('[Listen Analyze] failed:', error);
-    return res.status(500).json({ success: false, error: error.message });
+    return res.status(error?.statusCode || 500).json({
+      success: false,
+      errorCode: error?.errorCode || 'LISTEN_ANALYZE_FAILED',
+      ...(error?.retryAfterSec ? { retryAfterSec: error.retryAfterSec } : {}),
+      error: sanitizeUpstreamErrorMessage(error?.message, '精听分析服务暂时不可用，请稍后重试'),
+    });
   }
 });
 app.post('/api/listen/generate-material', async (req, res) => {
@@ -3845,10 +3853,34 @@ app.post('/api/vocab/lookup', (req, res) => {
     }
 
     const placeholders = words.map(() => '?').join(', ');
+    const includePayload = req.body?.includePayload === true;
+    if (includePayload) {
+      const rows = db.prepare(`
+        SELECT *
+        FROM vocabulary
+        WHERE user_id = ? AND word COLLATE NOCASE IN (${placeholders})
+        ORDER BY added_at DESC
+      `).all(userId, ...words);
+      return res.json({
+        items: rows.map((row) => {
+          let payload = {};
+          let reviewHistory = [];
+          try { payload = row.payload ? JSON.parse(row.payload) : {}; } catch (_) {}
+          try { reviewHistory = row.review_history ? JSON.parse(row.review_history) : []; } catch (_) {}
+          return {
+            ...row,
+            payload,
+            review_history: reviewHistory,
+            _light: false,
+          };
+        }),
+      });
+    }
+
     const rows = db.prepare(`
       SELECT ${LIGHT_SELECT}
       FROM vocabulary
-      WHERE user_id = ? AND word IN (${placeholders}) COLLATE NOCASE
+      WHERE user_id = ? AND word COLLATE NOCASE IN (${placeholders})
       ORDER BY added_at DESC
     `).all(userId, ...words);
 
@@ -6287,6 +6319,68 @@ function hasEnZhDifyDisplayPayload(payload) {
   return hasDifyEnrichmentPayload(payload);
 }
 
+const CAMBRIDGE_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const CAMBRIDGE_MEMORY_CACHE_MAX = 500;
+const cambridgeMemoryCache = new Map();
+
+function getCachedCambridgeEntry(word, edition = 'english-chinese-simplified') {
+  const wordLower = String(word || '').trim().toLowerCase();
+  if (!wordLower) return null;
+  const cacheKey = `${edition}:${wordLower}`;
+  const now = Date.now();
+  const memHit = cambridgeMemoryCache.get(cacheKey);
+  if (memHit) {
+    if (now - memHit.updatedAt < CAMBRIDGE_CACHE_TTL_MS) {
+      // 刷新 LRU 位置
+      cambridgeMemoryCache.delete(cacheKey);
+      cambridgeMemoryCache.set(cacheKey, memHit);
+      return memHit.entry;
+    }
+    cambridgeMemoryCache.delete(cacheKey);
+  }
+  try {
+    const row = db.prepare(`
+      SELECT entry_json, updated_at FROM cambridge_entry_cache
+      WHERE word_lower = ? AND edition = ?
+    `).get(wordLower, edition);
+    if (row?.entry_json && now - Number(row.updated_at || 0) < CAMBRIDGE_CACHE_TTL_MS) {
+      const entry = JSON.parse(row.entry_json);
+      if (entry && typeof entry === 'object') {
+        if (cambridgeMemoryCache.size >= CAMBRIDGE_MEMORY_CACHE_MAX) {
+          const oldestKey = cambridgeMemoryCache.keys().next().value;
+          if (oldestKey) cambridgeMemoryCache.delete(oldestKey);
+        }
+        cambridgeMemoryCache.set(cacheKey, { entry, updatedAt: Number(row.updated_at) });
+        return entry;
+      }
+    }
+  } catch (err) {
+    console.warn(`[Dict Query] 读取 Cambridge 共享缓存警告 (${wordLower}):`, err.message);
+  }
+  return null;
+}
+
+function setCachedCambridgeEntry(word, edition, entry) {
+  const wordLower = String(word || '').trim().toLowerCase();
+  if (!wordLower || !entry || typeof entry !== 'object') return;
+  const ed = String(edition || 'english-chinese-simplified');
+  const cacheKey = `${ed}:${wordLower}`;
+  const now = Date.now();
+  if (cambridgeMemoryCache.size >= CAMBRIDGE_MEMORY_CACHE_MAX) {
+    const oldestKey = cambridgeMemoryCache.keys().next().value;
+    if (oldestKey) cambridgeMemoryCache.delete(oldestKey);
+  }
+  cambridgeMemoryCache.set(cacheKey, { entry, updatedAt: now });
+  try {
+    db.prepare(`
+      INSERT OR REPLACE INTO cambridge_entry_cache (word_lower, edition, entry_json, updated_at)
+      VALUES (?, ?, ?, ?)
+    `).run(wordLower, ed, JSON.stringify(entry), now);
+  } catch (err) {
+    console.warn(`[Dict Query] 写入 Cambridge 共享缓存警告 (${wordLower}):`, err.message);
+  }
+}
+
 function settleWithin(promise, timeoutMs) {
   return promise ? Promise.race([promise, new Promise((resolve) => setTimeout(() => resolve(null), timeoutMs))]) : Promise.resolve(null);
 }
@@ -6349,15 +6443,27 @@ app.post('/api/dify/dict-query', async (req, res) => {
   const cambridgeEdition = dictType === 'en_en_business' ? 'english' : 'english-chinese-simplified';
   const cambridgeMergeMode = dictType === 'en_en_business' ? 'en_en' : 'en_zh';
   const useEnZhDifySyncPath = dictType === 'en_zh_bidirectional' && !useCambridgeWordPath;
-  const cambridgePromise = useCambridgeWordPath
-    ? fetchCambridgeEntry(cleanWord, { edition: cambridgeEdition }).catch((error) => {
+  const dictFastReturnEnabled = process.env.ENABLE_DICT_CACHE_FAST_RETURN !== '0';
+  let cambridgePromise = null;
+  const ensureCambridgePromise = () => {
+    if (!useCambridgeWordPath) return null;
+    if (cambridgePromise) return cambridgePromise;
+    const cachedCam = getCachedCambridgeEntry(cleanWord, cambridgeEdition);
+    if (cachedCam) {
+      cambridgePromise = Promise.resolve(cachedCam);
+      return cambridgePromise;
+    }
+    cambridgePromise = fetchCambridgeEntry(cleanWord, { edition: cambridgeEdition })
+      .then((entry) => {
+        if (entry) setCachedCambridgeEntry(cleanWord, cambridgeEdition, entry);
+        return entry;
+      })
+      .catch((error) => {
         if (error?.code !== 'CAMBRIDGE_CIRCUIT_OPEN') {
           console.warn(`[Dict Query] Cambridge 抓取失败，回退 Dify (${cleanWord}):`, error.message);
         }
         return null;
-      })
-    : null;
-  if (useCambridgeWordPath) {
+      });
     persistCambridgeWhenReady({
       promise: cambridgePromise,
       cleanWord,
@@ -6368,7 +6474,8 @@ app.post('/api/dify/dict-query', async (req, res) => {
       userId: cleanUserId,
       mergeMode: cambridgeMergeMode,
     });
-  }
+    return cambridgePromise;
+  };
 
   // 生词本：有可展示内容则构建种子（单词/短语/中文均可秒开）；单词路径还可补缺 Cam 缓存
   let vocabSeedPayload = null;
@@ -6398,7 +6505,7 @@ app.post('/api/dify/dict-query', async (req, res) => {
     console.warn('[Dict Query] 检索 vocabulary 库警告:', vocabErr.message);
   }
 
-  const kickEnrichmentIfNeeded = (payload) => {
+  const kickEnrichmentIfNeeded = (payload, bgCambridgePromise = null) => {
     const needsEnrichment = !hasDifyEnrichmentPayload(payload);
     if (needsEnrichment) {
       runBackgroundDifyDictEnrichment({
@@ -6409,7 +6516,7 @@ app.post('/api/dify/dict-query', async (req, res) => {
         locale,
         user_current_profile,
         userId: cleanUserId,
-        cambridgePromise,
+        cambridgePromise: bgCambridgePromise,
       });
     }
     return needsEnrichment;
@@ -6562,9 +6669,19 @@ app.post('/api/dify/dict-query', async (req, res) => {
             };
           }
 
-          if (cambridgePromise) {
-            const cambridge = await settleWithin(cambridgePromise, hasCambridgeDisplayPayload(basePayload) ? 3000 : 8000);
-            if (cambridge) basePayload = mergeCambridgeWithDify(cambridge, basePayload, { mode: cambridgeMergeMode });
+          if (useCambridgeWordPath) {
+            if (dictFastReturnEnabled && hasCambridgeDisplayPayload(basePayload)) {
+              // 缓存已含 Cambridge 可展示主体：零外网等待秒开
+            } else {
+              const cachedCam = getCachedCambridgeEntry(cleanWord, cambridgeEdition);
+              if (cachedCam) {
+                basePayload = mergeCambridgeWithDify(cachedCam, basePayload, { mode: cambridgeMergeMode });
+              } else if (!dictFastReturnEnabled) {
+                const camPromise = ensureCambridgePromise();
+                const cambridge = await settleWithin(camPromise, hasCambridgeDisplayPayload(basePayload) ? 3000 : 8000);
+                if (cambridge) basePayload = mergeCambridgeWithDify(cambridge, basePayload, { mode: cambridgeMergeMode });
+              }
+            }
           }
 
           basePayload = sanitizeDictPayloadForDisplay(basePayload);
@@ -6576,7 +6693,7 @@ app.post('/api/dify/dict-query', async (req, res) => {
             console.log(`[Dict Query] 缓存过瘦，改走 Cambridge 秒开: "${cleanWord}"`);
           } else {
             console.log(`[Dict Query] 命中本地词典历史缓存: "${cleanWord}" (${dictType})`);
-            const needsEnrichment = kickEnrichmentIfNeeded(basePayload);
+            const needsEnrichment = kickEnrichmentIfNeeded(basePayload, null);
             return res.json({
               ...cachedResult,
               ok: true,
@@ -6606,7 +6723,7 @@ app.post('/api/dify/dict-query', async (req, res) => {
       locale,
       user_current_profile,
       userId: cleanUserId,
-      cambridgePromise,
+      cambridgePromise: useCambridgeWordPath ? ensureCambridgePromise() : null,
     });
     const payload = sanitizeDictPayloadForDisplay({
       ...vocabSeedPayload,
@@ -6626,6 +6743,10 @@ app.post('/api/dify/dict-query', async (req, res) => {
   // 2. 单词首查 / 其它词典：Cambridge 秒开 + 生词本种子补缺（短语/中文不会进入此分支）
   const resolvedDirection = resolveDictDirection(dictType, direction, cleanWord);
   console.log(`[Dict Query] Cambridge 秒开（生词本仅作种子）: "${cleanWord}" (${dictType})`);
+  const cachedCambridgeCold = useCambridgeWordPath ? getCachedCambridgeEntry(cleanWord, cambridgeEdition) : null;
+  const activeCambridgePromise = useCambridgeWordPath
+    ? (cachedCambridgeCold ? Promise.resolve(cachedCambridgeCold) : ensureCambridgePromise())
+    : null;
   runBackgroundDifyDictEnrichment({
     cleanWord,
     dictType,
@@ -6634,10 +6755,18 @@ app.post('/api/dify/dict-query', async (req, res) => {
     locale,
     user_current_profile,
     userId: cleanUserId,
-    cambridgePromise,
+    cambridgePromise: activeCambridgePromise,
   });
 
-  const cambridge = await settleWithin(cambridgePromise, 8000);
+  let cambridge = cachedCambridgeCold;
+  if (!cambridge && activeCambridgePromise) {
+    if (dictFastReturnEnabled) {
+      const coldBudgetMs = Math.max(200, Math.min(900, Number(process.env.DICT_CAMBRIDGE_COLD_BUDGET_MS || 700)));
+      cambridge = await settleWithin(activeCambridgePromise, coldBudgetMs);
+    } else {
+      cambridge = await settleWithin(cambridgePromise, 8000);
+    }
+  }
   let instantPayload = vocabSeedPayload
     ? { ...buildInstantDictPayload(cleanWord, dictType), ...vocabSeedPayload }
     : buildInstantDictPayload(cleanWord, dictType);
@@ -6693,39 +6822,63 @@ app.post('/api/dify/write-review', async (req, res) => {
   } = require('./services/gameTheoryKnowledge');
   const injected = loadInjectedKnowledgeSafe(db, userId, 'writing');
 
-  try {
+  const resilientMod = require('./services/upstreamAiClient');
+  const guardMod = require('./services/difyResponseGuard');
+  const asyncMod = require('./services/asyncAiTaskRunner');
+  const sanitizeErr = typeof guardMod?.sanitizeUpstreamErrorMessage === 'function'
+    ? guardMod.sanitizeUpstreamErrorMessage
+    : ((msg, fb) => msg || fb);
+  const runWriteReview = async () => {
     console.log(`[Write Review] 开始进行书面批阅评估，主题: "${theme}"`);
 
-    const response = await fetch(`${baseUrl}/workflows/run`, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${apiKey}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        inputs: attachKnowledgeContext({
-          user_text: user_text.trim(),
-          mail_intent: mail_intent.trim(),
-          theme: theme.trim(),
-          user_current_profile: resolveProfileForDify(userId, user_current_profile)
-        }, injected.context),
-        response_mode: 'blocking',
-        user: userId
-      })
-    });
+    const invokeDify = async () => {
+      const response = await fetch(`${baseUrl}/workflows/run`, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${apiKey}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          inputs: attachKnowledgeContext({
+            user_text: user_text.trim(),
+            mail_intent: mail_intent.trim(),
+            theme: theme.trim(),
+            user_current_profile: resolveProfileForDify(userId, user_current_profile)
+          }, injected.context),
+          response_mode: 'blocking',
+          user: userId
+        })
+      });
 
-    if (!response.ok) {
-      const errText = await response.text();
-      console.error(`[Write Review] Dify 服务器返回错误(${response.status}):`, errText);
-      return res.status(response.status).json({ success: false, error: `Dify 接口异常: ${response.status}`, details: errText });
-    }
+      if (!response.ok) {
+        const errText = await response.text();
+        console.error(`[Write Review] Dify 服务器返回错误(${response.status}):`, errText);
+        if (typeof resilientMod?.createHttpStatusError === 'function') {
+          throw resilientMod.createHttpStatusError(response.status, errText, '书面批阅');
+        }
+        const err = new Error(`Dify 接口异常: ${response.status}`);
+        err.statusCode = response.status;
+        throw err;
+      }
+      return response.json();
+    };
 
-    const data = await response.json();
+    const data = typeof resilientMod?.runWithResilience === 'function'
+      ? await resilientMod.runWithResilience({
+          channel: 'dify:write_review',
+          pool: 'realtime',
+          label: '书面批阅',
+          fn: invokeDify,
+        })
+      : await invokeDify();
     const resultStr = data?.data?.outputs?.result;
 
     if (!resultStr) {
       console.warn('[Write Review] 工作流未返回 result 字段:', data);
-      return res.status(500).json({ success: false, error: 'Dify 工作流未返回正确的 result 字段' });
+      const emptyErr = new Error('书面批阅未返回有效结果，请稍后重试');
+      emptyErr.statusCode = 502;
+      emptyErr.errorCode = 'UPSTREAM_EMPTY_OUTPUT';
+      throw emptyErr;
     }
 
     let parsedResult;
@@ -6735,7 +6888,10 @@ app.post('/api/dify/write-review', async (req, res) => {
         : JSON.parse(extractJsonFromString(resultStr));
     } catch (e) {
       console.error('[Write Review] 解析 result JSON 失败:', e, resultStr);
-      return res.status(500).json({ success: false, error: '工作流结果解析异常，返回数据非合法 JSON' });
+      const jsonErr = new Error('书面批阅返回格式异常，请稍后重试');
+      jsonErr.statusCode = 502;
+      jsonErr.errorCode = 'UPSTREAM_INVALID_JSON';
+      throw jsonErr;
     }
 
     const responseData = {
@@ -6747,16 +6903,34 @@ app.post('/api/dify/write-review', async (req, res) => {
 
     console.log(`[Write Review] 批阅成功，已清理并返回纯 JSON 数据`);
     appendKnowledgeTracesSafe(db, userId, injected.ids, { module: 'writing', action: 'analyzed' });
-    return res.json({
+    return {
       success: true,
       data: responseData,
       knowledgeReminder: injected.reminder,
       knowledgeSynced: injected.syncedCount,
       knowledgeUsed: injected.usedCount,
+    };
+  };
+
+  if (typeof asyncMod?.shouldRunAsyncAiTask === 'function' && asyncMod.shouldRunAsyncAiTask(req)) {
+    return asyncMod.enqueueAiTask(req, res, {
+      taskType: 'write_review',
+      taskName: '英文书面批阅评估',
+      runner: runWriteReview,
+      fallbackError: '书面批阅服务暂时不可用，请稍后重试',
     });
+  }
+
+  try {
+    return res.json(await runWriteReview());
   } catch (error) {
     console.error('[Write Review] 服务端请求异常', error);
-    return res.status(500).json({ success: false, error: `服务器内部异常: ${error.message}` });
+    return res.status(error?.statusCode || 500).json({
+      success: false,
+      errorCode: error?.errorCode || 'WRITE_REVIEW_FAILED',
+      ...(error?.retryAfterSec ? { retryAfterSec: error.retryAfterSec } : {}),
+      error: sanitizeErr(error?.message, '书面批阅服务暂时不可用，请稍后重试'),
+    });
   }
 });
 
@@ -9094,11 +9268,26 @@ async function runDailyExtractAsync(taskId, requestBody, wordsLeft, phrasesLeft,
 
 app.post('/api/read/material-cache', async (req, res) => {
   try {
-    res.json(await readMaterialCacheService.getOrGenerate(db, {
+    const params = {
       userId: req.auth.userId,
       theme: req.body?.theme,
       sceneType: req.body?.sceneType,
       sceneFramework: req.body?.sceneFramework,
+    };
+    if (req.body?.checkOnly === true) {
+      return res.json(readMaterialCacheService.get(db, params));
+    }
+    const useAsyncEnqueue = process.env.ENABLE_READ_MATERIAL_ASYNC !== '0' && req.body?.sync !== true;
+    if (useAsyncEnqueue) {
+      return res.json(readMaterialCacheService.getOrEnqueue(db, {
+        ...params,
+        generateFn: readMaterialCacheService.generateWithDify,
+        source: 'on_demand',
+        taskQueue,
+      }));
+    }
+    return res.json(await readMaterialCacheService.getOrGenerate(db, {
+      ...params,
       generateFn: readMaterialCacheService.generateWithDify,
       source: 'on_demand',
     }));
@@ -9152,6 +9341,15 @@ app.get('/api/system/date', (req, res) => {
   try {
     const shanghaiDate = dailyPackService.getPackDate();
     res.json({ success: true, date: shanghaiDate });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+app.get('/api/system/ai-resilience', (_req, res) => {
+  try {
+    const upstreamAiClient = require('./services/upstreamAiClient');
+    res.json({ success: true, snapshot: upstreamAiClient.getHealthSnapshot() });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
   }
@@ -9893,54 +10091,87 @@ app.post('/api/grammar-polish', async (req, res) => {
     return res.status(400).json({ success: false, error: '缺少原始文本 (originalText)' });
   }
 
-  try {
-    // ???????????????????????????????????????????????????????????????????(????????????Key ?????)
-    const difyApiKey = process.env.DIFY_GRAMMAR_API_KEY;
-    const baseUrl = process.env.VITE_DIFY_API_BASE_URL || process.env.DIFY_API_BASE_URL || 'https://dify.234124123.xyz/v1';
+  const { assertDifyWorkflowSucceeded, sanitizeUpstreamErrorMessage } = require('./services/difyResponseGuard');
+  const { runWithResilience, createHttpStatusError } = require('./services/upstreamAiClient');
+  const { shouldRunAsyncAiTask, enqueueAiTask } = require('./services/asyncAiTaskRunner');
+  const difyApiKey = process.env.DIFY_GRAMMAR_API_KEY;
+  if (!difyApiKey) {
+    return res.status(503).json({ success: false, errorCode: 'DIFY_KEY_MISSING', error: '语法润色服务暂未配置，请联系管理员' });
+  }
+  const baseUrl = process.env.VITE_DIFY_API_BASE_URL || process.env.DIFY_API_BASE_URL || 'https://dify.234124123.xyz/v1';
 
-    const response = await fetch(`${baseUrl}/workflows/run`, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${difyApiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        inputs: injectOralSystemTime({
-          original_text: originalText,
-          user_current_profile: resolveProfileForDify(userId, user_current_profile)
-        }),
-        response_mode: 'blocking',
-        user: userId,
-      }),
-    });
+  const runPolish = async () => {
+    const data = await runWithResilience({
+      channel: 'dify:grammar_polish',
+      pool: 'realtime',
+      label: '语法润色',
+      fn: async () => {
+        const response = await fetch(`${baseUrl}/workflows/run`, {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${difyApiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            inputs: injectOralSystemTime({
+              original_text: originalText,
+              user_current_profile: resolveProfileForDify(userId, user_current_profile)
+            }),
+            response_mode: 'blocking',
+            user: userId,
+          }),
+        });
 
-    if (!response.ok) {
-      const errText = await response.text();
-      console.error('Dify 发音纠正请求失败:', response.status, errText);
-      let errorMsg = errText;
-      try {
-        const errObj = JSON.parse(errText);
-        if (errObj.code === "not_chat_app") {
-           errorMsg = "Dify 工作流配置错误: 请使用 workflow 模式的 API 路径 (/workflows/run)";
+        if (!response.ok) {
+          const errText = await response.text();
+          console.error('Dify 发音纠正请求失败:', response.status, errText);
+          let errorMsg = errText;
+          try {
+            const errObj = JSON.parse(errText);
+            if (errObj.code === "not_chat_app") {
+              errorMsg = "Dify 工作流配置错误: 请使用 workflow 模式的 API 路径 (/workflows/run)";
+            }
+          } catch(e) {}
+          throw createHttpStatusError(response.status, errorMsg, '语法润色');
         }
-      } catch(e) {}
+        return response.json();
+      },
+    });
+    assertDifyWorkflowSucceeded(data, '语法润色');
 
-      return res.status(response.status).json({ success: false, error: `Dify 请求失败: ${response.status} - ${errorMsg}` });
+    const polishedText = String(data?.data?.outputs?.polished_result ?? data?.data?.outputs?.result ?? '').trim();
+    if (!polishedText) {
+      const emptyErr = new Error('语法润色未返回有效结果，请稍后重试');
+      emptyErr.statusCode = 502;
+      emptyErr.errorCode = 'UPSTREAM_EMPTY_OUTPUT';
+      throw emptyErr;
     }
 
-    const data = await response.json();
-    console.log('Dify 原始返回:', JSON.stringify(data, null, 2));
-
-    // ?? Grammar_Polish_Engine.yml ??????????????????????????????????????polished_result
-    const polishedText = data?.data?.outputs?.polished_result || '未获取到润色结果，请检查工作流配置。';
-
-    res.json({
+    return {
       success: true,
       polishedText
+    };
+  };
+
+  if (shouldRunAsyncAiTask(req)) {
+    return enqueueAiTask(req, res, {
+      taskType: 'grammar_polish',
+      taskName: '高阶语法润色',
+      runner: runPolish,
+      fallbackError: '语法润色服务异常，请稍后重试',
     });
+  }
+
+  try {
+    return res.json(await runPolish());
   } catch (err) {
     console.error('发音纠正 API 异常:', err);
-    res.status(500).json({ success: false, error: '发音纠正服务异常' });
+    return res.status(err?.statusCode || 500).json({
+      success: false,
+      errorCode: err?.errorCode || 'GRAMMAR_POLISH_FAILED',
+      ...(err?.retryAfterSec ? { retryAfterSec: err.retryAfterSec } : {}),
+      error: sanitizeUpstreamErrorMessage(err?.message, '语法润色服务异常，请稍后重试'),
+    });
   }
 });
 
@@ -10044,19 +10275,30 @@ app.post('/api/game-theory/analyze', async (req, res) => {
       }
 
       const data = await response.json();
+      const { assertDifyWorkflowSucceeded } = require('./services/difyResponseGuard');
+      const { extractJsonObject } = require('./services/openaiCompatLlm');
+      try {
+        assertDifyWorkflowSucceeded(data, '博弈研判');
+      } catch (wfErr) {
+        console.error('Dify 博弈分析工作流失败:', wfErr.rawUpstreamError || wfErr.message);
+        taskQueue.updateTask(task.id, {
+          status: 'failed',
+          error: wfErr.message,
+        });
+        return;
+      }
       taskQueue.updateTask(task.id, { progress: 80, logs: ['正在解析研判结果…'] });
 
       const rawResult = data?.data?.outputs?.analysis_result ?? data?.data?.outputs?.result ?? data?.answer ?? data?.message ?? '';
-      const cleanJson = String(rawResult).replace(/```json/g, '').replace(/```/g, '').trim();
 
       let parsedResult;
       try {
-        parsedResult = JSON.parse(cleanJson);
+        parsedResult = extractJsonObject(rawResult);
       } catch (e) {
         console.error('解析 Dify 返回的 JSON 失败:', e, rawResult);
         taskQueue.updateTask(task.id, {
           status: 'failed',
-          error: '博弈研判结果格式异常，无法解析 JSON',
+          error: '博弈研判结果格式异常，请稍后重试',
         });
         return;
       }
@@ -10297,9 +10539,21 @@ function withResolvedGameTheoryProfile(body = {}) {
 }
 
 app.post('/api/game-theory/session/start', async (req, res) => {
-  try {
+  const { shouldRunAsyncAiTask, enqueueAiTask } = require('./services/asyncAiTaskRunner');
+  const startFn = async () => {
     const session = await gameTheorySession.startSession(withResolvedGameTheoryProfile(req.body || {}));
-    res.json({ success: true, session, session_id: session.session_id });
+    return { success: true, session, session_id: session.session_id };
+  };
+  if (shouldRunAsyncAiTask(req)) {
+    return enqueueAiTask(req, res, {
+      taskType: 'game_theory_session_start',
+      taskName: '启动多人博弈沙盘',
+      runner: startFn,
+      fallbackError: '启动多人博弈会话失败，请稍后重试',
+    });
+  }
+  try {
+    return res.json(await startFn());
   } catch (err) {
     console.error('启动多人博弈会话失败:', err);
     sendGameTheorySessionError(res, err);
@@ -10660,61 +10914,73 @@ app.post('/api/game-theory/ascension', async (req, res) => {
   if (hasEmptyWhy) {
     return res.status(400).json({ success: false, error: '每一层因果均不能为空，请填写完整五层推演' });
   }
-  try {
-    const difyApiKey = process.env.DIFY_COGNITIVE_API_KEY || process.env.VITE_DIFY_COGNITIVE_KEY;
-    if (!difyApiKey) {
-      return res.status(503).json({ success: false, error: '后端未配置 DIFY_COGNITIVE_API_KEY，请检查环境变量' });
-    }
-    const baseUrl = process.env.VITE_DIFY_API_BASE_URL || process.env.DIFY_API_BASE_URL || 'https://dify.234124123.xyz/v1';
-    const {
-      loadInjectedKnowledgeSafe,
-      attachKnowledgeContext,
-      appendKnowledgeTracesSafe,
-    } = require('./services/gameTheoryKnowledge');
-    const injected = loadInjectedKnowledgeSafe(db, userId, 'game_theory');
+  const difyApiKey = process.env.DIFY_COGNITIVE_API_KEY || process.env.VITE_DIFY_COGNITIVE_KEY;
+  if (!difyApiKey) {
+    return res.status(503).json({ success: false, errorCode: 'DIFY_KEY_MISSING', error: '后端未配置 DIFY_COGNITIVE_API_KEY，请检查环境变量' });
+  }
+  const baseUrl = process.env.VITE_DIFY_API_BASE_URL || process.env.DIFY_API_BASE_URL || 'https://dify.234124123.xyz/v1';
+  const {
+    loadInjectedKnowledgeSafe,
+    attachKnowledgeContext,
+    appendKnowledgeTracesSafe,
+  } = require('./services/gameTheoryKnowledge');
+  const { assertDifyWorkflowSucceeded, sanitizeUpstreamErrorMessage } = require('./services/difyResponseGuard');
+  const { runWithResilience, createHttpStatusError } = require('./services/upstreamAiClient');
+  const { extractJsonObject } = require('./services/openaiCompatLlm');
+  const { shouldRunAsyncAiTask, enqueueAiTask } = require('./services/asyncAiTaskRunner');
+  const injected = loadInjectedKnowledgeSafe(db, userId, 'game_theory');
 
-    const response = await fetch(`${baseUrl}/workflows/run`, {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${difyApiKey}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        inputs: attachKnowledgeContext({
-          event_text,
-          layers_text: layers.map(l => `Why-${l.level}: ${l.why}`).join('\n'),
-          dimension,
-          game_model: game_model || 'prisoner_dilemma',
-          scene_type: scene_type || 'corp_clash',
-          user_current_profile: resolveProfileForDify(userId, user_current_profile),
-          _system_time: getOralSystemFormattedTime(),
-          _system_timestamp_ms: Date.now()
-        }, injected.context),
-        response_mode: 'blocking',
-        user: userId,
-      }),
-    });
-
-    if (!response.ok) {
-      const errText = await response.text();
-      console.error('Dify 发音纠正请求失败:', response.status, errText);
-      return res.status(response.status).json({ success: false, error: `Dify 请求失败: ${response.status} - ${errText}` });
-    }
-
-    const data = await response.json();
-    const raw = data?.data?.outputs?.result ?? data?.data?.outputs?.analysis_result ?? data?.answer ?? data?.message ?? '';
-    const cleanJson = String(raw).replace(/```json/g, '').replace(/```/g, '').trim();
-    if (/^internal server error$/i.test(cleanJson)) {
-      console.error('Dify 升维工作流内部错误:', data);
-      return res.status(502).json({ success: false, error: '升维工作流内部错误，请检查 Dify 工作流配置或模型服务' });
-    }
-
+  const runAscension = async () => {
     let parsedResult;
     let resultSource = 'dify';
     try {
-      parsedResult = JSON.parse(cleanJson);
+      const data = await runWithResilience({
+        channel: 'dify:ascension',
+        pool: 'realtime',
+        label: '升维分析',
+        fn: async () => {
+          const response = await fetch(`${baseUrl}/workflows/run`, {
+            method: 'POST',
+            headers: {
+              'Authorization': `Bearer ${difyApiKey}`,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+              inputs: attachKnowledgeContext({
+                event_text,
+                layers_text: layers.map(l => `Why-${l.level}: ${l.why}`).join('\n'),
+                dimension,
+                game_model: game_model || 'prisoner_dilemma',
+                scene_type: scene_type || 'corp_clash',
+                user_current_profile: resolveProfileForDify(userId, user_current_profile),
+                _system_time: getOralSystemFormattedTime(),
+                _system_timestamp_ms: Date.now()
+              }, injected.context),
+              response_mode: 'blocking',
+              user: userId,
+            }),
+          });
+          if (!response.ok) {
+            const errText = await response.text();
+            console.error('[Ascension] Dify 请求失败:', response.status, errText);
+            throw createHttpStatusError(response.status, errText, '升维分析');
+          }
+          return response.json();
+        },
+      });
+      const raw = data?.data?.outputs?.result ?? data?.data?.outputs?.analysis_result ?? data?.answer ?? data?.message ?? '';
+      const cleanJson = String(raw).replace(/```json/g, '').replace(/```/g, '').trim();
+      if (/^internal server error$/i.test(cleanJson)) {
+        console.error('Dify 升维工作流内部错误:', data);
+        const internalErr = new Error('升维工作流内部错误，请检查 Dify 工作流配置或模型服务');
+        internalErr.statusCode = 502;
+        internalErr.errorCode = 'DIFY_INTERNAL_ERROR';
+        throw internalErr;
+      }
+      assertDifyWorkflowSucceeded(data, '升维分析');
+      parsedResult = extractJsonObject(raw);
     } catch (e) {
-      console.warn("[Ascension] Dify JSON parse failed, falling back to LLM:", e.message);
+      console.warn("[Ascension] Dify workflow/JSON failed, falling back to LLM:", e.message);
       try {
         const ascFallback = require("./services/ascensionFallback");
         parsedResult = await ascFallback.analyzeAscension({
@@ -10723,7 +10989,12 @@ app.post('/api/game-theory/ascension', async (req, res) => {
         resultSource = 'llm_fallback';
       } catch (fallbackErr) {
         console.error("[Ascension] LLM fallback also failed:", fallbackErr.message);
-        return res.status(500).json({ success: false, error: '???????????? LLM ??????: ' + fallbackErr.message });
+        const status = fallbackErr?.statusCode === 401 ? 502 : (fallbackErr?.statusCode === 503 ? 503 : 500);
+        const errOut = new Error(sanitizeUpstreamErrorMessage(fallbackErr?.message, '升维分析服务暂不可用，请稍后重试'));
+        errOut.statusCode = status;
+        errOut.errorCode = fallbackErr?.errorCode || e?.errorCode || 'ASCENSION_UPSTREAM_FAILED';
+        if (fallbackErr?.retryAfterSec) errOut.retryAfterSec = fallbackErr.retryAfterSec;
+        throw errOut;
       }
     }
 
@@ -10732,17 +11003,35 @@ app.post('/api/game-theory/ascension', async (req, res) => {
       action: 'analyzed',
     });
     afterKnowledgeInjected(userId, injected.ids);
-    res.json({
+    return {
       success: true,
       result: parsedResult,
       source: resultSource,
       knowledgeReminder: injected.reminder,
       knowledgeSynced: injected.syncedCount,
       knowledgeUsed: injected.usedCount,
+    };
+  };
+
+  if (shouldRunAsyncAiTask(req)) {
+    return enqueueAiTask(req, res, {
+      taskType: 'game_theory_ascension',
+      taskName: '高维因果升维研判',
+      runner: runAscension,
+      fallbackError: '升维分析服务暂不可用，请稍后重试',
     });
+  }
+
+  try {
+    return res.json(await runAscension());
   } catch (err) {
     console.error('博弈引擎分析异常:', err);
-    res.status(500).json({ success: false, error: '博弈分析引擎异常: ' + err.message });
+    return res.status(err?.statusCode || 500).json({
+      success: false,
+      errorCode: err?.errorCode || 'ASCENSION_UPSTREAM_FAILED',
+      ...(err?.retryAfterSec ? { retryAfterSec: err.retryAfterSec } : {}),
+      error: sanitizeUpstreamErrorMessage(err?.message, '博弈分析引擎异常，请稍后重试'),
+    });
   }
 });
 
@@ -10816,19 +11105,43 @@ app.delete('/api/game-theory/prototypes/:id', (req, res) => {
 
 // 获取所有手段（系统默认 + 用户自定义）
 app.post('/api/read/penetration/analyze', async (req, res) => {
-  try {
+  const { shouldRunAsyncAiTask, enqueueAiTask } = require('./services/asyncAiTaskRunner');
+  const { runWithResilience } = require('./services/upstreamAiClient');
+  const { sanitizeUpstreamErrorMessage } = require('./services/difyResponseGuard');
+  const runPenetration = async () => {
     const userId = req.body?.userId || req.body?.user || 'default-user';
-    const result = await analyzeReadPenetration({
-      sceneType: req.body?.scene_type,
-      textInput: req.body?.text_input,
-      userId,
-      userProfile: resolveProfileForDify(userId, req.body?.user_current_profile),
-      systemTime: req.body?._system_time || '',
+    const result = await runWithResilience({
+      channel: 'dify:read_penetration',
+      pool: 'realtime',
+      label: '深度阅读解析',
+      fn: () => analyzeReadPenetration({
+        sceneType: req.body?.scene_type,
+        textInput: req.body?.text_input,
+        userId,
+        userProfile: resolveProfileForDify(userId, req.body?.user_current_profile),
+        systemTime: req.body?._system_time || '',
+      }),
     });
-    res.json({ success: true, result });
+    return { success: true, result };
+  };
+  if (shouldRunAsyncAiTask(req)) {
+    return enqueueAiTask(req, res, {
+      taskType: 'read_penetration',
+      taskName: '深度阅读认知穿透解析',
+      runner: runPenetration,
+      fallbackError: '深度解析服务暂时不可用，请稍后重试',
+    });
+  }
+  try {
+    return res.json(await runPenetration());
   } catch (error) {
     console.error('[Read Penetration] analyze failed:', error);
-    res.status(error.statusCode || 500).json({ success: false, error: error.message });
+    return res.status(error?.statusCode || 500).json({
+      success: false,
+      errorCode: error?.errorCode || 'READ_PENETRATION_FAILED',
+      ...(error?.retryAfterSec ? { retryAfterSec: error.retryAfterSec } : {}),
+      error: sanitizeUpstreamErrorMessage(error?.message, '深度解析服务暂时不可用，请稍后重试'),
+    });
   }
 });
 
@@ -11184,76 +11497,120 @@ app.post('/api/aesthetics/analyze', async (req, res) => {
   if (!userResponse) {
     return res.status(400).json({ success: false, error: '请输入待研判的应对内容' });
   }
-  const runFallback = async (reason) => {
+  const { shouldRunAsyncAiTask, enqueueAiTask } = require('./services/asyncAiTaskRunner');
+  const { runWithResilience, createHttpStatusError } = require('./services/upstreamAiClient');
+  const { sanitizeUpstreamErrorMessage } = require('./services/difyResponseGuard');
+
+  const computeFallback = async (reason) => {
     console.warn('[Aesthetics] Dify unavailable, falling back to LLM:', reason);
     const { analyze } = require('./services/aestheticsFallback');
     const result = await analyze(
       { scene_category: sceneCategory, user_response: userResponse },
       process.env.AESTHETICS_LLM_API_KEY || process.env.LISTEN_LLM_API_KEY || '',
     );
-    return res.json({ success: true, result, source: 'llm_fallback' });
+    return { success: true, result, source: 'llm_fallback' };
   };
 
   const apiKey = process.env.DIFY_HIGH_AESTHETICS_API_KEY || process.env.VITE_DIFY_HIGH_AESTHETICS_KEY;
   const baseUrl = process.env.DIFY_API_BASE_URL || 'https://dify.234124123.xyz/v1';
-  if (!apiKey) {
-    try { return await runFallback('Dify API Key missing'); }
-    catch { return res.status(503).json({ success: false, error: '高阶审美研判服务未配置' }); }
+
+  const runAnalyze = async () => {
+    if (!apiKey) {
+      try { return await computeFallback('Dify API Key missing'); }
+      catch (fbErr) {
+        const err = new Error('高阶审美研判服务未配置');
+        err.statusCode = 503;
+        err.errorCode = fbErr?.errorCode || 'AESTHETICS_KEY_MISSING';
+        throw err;
+      }
+    }
+    try {
+      const payload = await runWithResilience({
+        channel: 'dify:aesthetics_analyze',
+        pool: 'realtime',
+        label: '高阶审美研判',
+        fn: async () => {
+          const response = await fetch(baseUrl.replace(/\/$/, '') + '/workflows/run', {
+            method: 'POST',
+            headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              inputs: attachKnowledgeContext({
+                scene_category: sceneCategory,
+                user_response: userResponse,
+                _system_time: new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }),
+                _system_timestamp_ms: Date.now(),
+              }, injected.context),
+              response_mode: 'blocking',
+              user: normalizeMemoryUserId(req.body?.userId || 'aesthetic-user'),
+            }),
+          });
+          if (!response.ok) {
+            const errText = await response.text().catch(() => '');
+            throw createHttpStatusError(response.status, errText, '高阶审美研判');
+          }
+          return response.json().catch(() => ({}));
+        },
+      });
+      let rawResult = payload?.data?.outputs?.json_result;
+      if (typeof rawResult === 'string') {
+        rawResult = rawResult.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
+        try { rawResult = JSON.parse(rawResult); } catch { rawResult = null; }
+      }
+      const score = Number(rawResult?.score);
+      const feedback = typeof rawResult?.feedback === 'string' ? rawResult.feedback.trim() : '';
+      if (!rawResult || !feedback || !Number.isFinite(score) || score < 0 || score > 10
+        || typeof rawResult.is_passed !== 'boolean') {
+        return await computeFallback('invalid Dify output');
+      }
+      const { ensureAestheticsResult } = require('./services/aestheticsResultGuard');
+      const ensured = ensureAestheticsResult(
+        { feedback, score, is_passed: rawResult.is_passed },
+        sceneCategory
+      );
+      appendKnowledgeTracesSafe(db, userId, injected.ids, { module: 'aesthetic', action: 'analyzed' });
+      return {
+        success: true,
+        result: {
+          feedback: ensured.feedback,
+          score: ensured.score,
+          is_passed: ensured.is_passed,
+        },
+        source: ensured.repaired ? 'dify_repaired' : 'dify',
+        knowledgeReminder: injected.reminder,
+        knowledgeSynced: injected.syncedCount,
+        knowledgeUsed: injected.usedCount,
+      };
+    } catch (error) {
+      try { return await computeFallback(error.message); }
+      catch (fallbackError) {
+        console.error('[Aesthetics] LLM fallback also failed:', fallbackError.message);
+        const err = new Error(sanitizeUpstreamErrorMessage(fallbackError?.message, '高阶审美研判服务暂时不可用'));
+        err.statusCode = fallbackError?.statusCode === 503 ? 503 : 502;
+        err.errorCode = fallbackError?.errorCode || error?.errorCode || 'AESTHETICS_UPSTREAM_FAILED';
+        if (fallbackError?.retryAfterSec) err.retryAfterSec = fallbackError.retryAfterSec;
+        throw err;
+      }
+    }
+  };
+
+  if (shouldRunAsyncAiTask(req)) {
+    return enqueueAiTask(req, res, {
+      taskType: 'aesthetics_analyze',
+      taskName: '高阶审美与社交研判',
+      runner: runAnalyze,
+      fallbackError: '高阶审美研判服务暂时不可用',
+    });
   }
+
   try {
-    const response = await fetch(baseUrl.replace(/\/$/, '') + '/workflows/run', {
-      method: 'POST',
-      headers: { Authorization: 'Bearer ' + apiKey, 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        inputs: attachKnowledgeContext({
-          scene_category: sceneCategory,
-          user_response: userResponse,
-          _system_time: new Date().toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }),
-          _system_timestamp_ms: Date.now(),
-        }, injected.context),
-        response_mode: 'blocking',
-        user: normalizeMemoryUserId(req.body?.userId || 'aesthetic-user'),
-      }),
-    });
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      return await runFallback(`Dify HTTP ${response.status}`);
-    }
-    let rawResult = payload?.data?.outputs?.json_result;
-    if (typeof rawResult === 'string') {
-      rawResult = rawResult.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
-      try { rawResult = JSON.parse(rawResult); } catch { rawResult = null; }
-    }
-    const score = Number(rawResult?.score);
-    const feedback = typeof rawResult?.feedback === 'string' ? rawResult.feedback.trim() : '';
-    if (!rawResult || !feedback || !Number.isFinite(score) || score < 0 || score > 10
-      || typeof rawResult.is_passed !== 'boolean') {
-      return await runFallback('invalid Dify output');
-    }
-    const { ensureAestheticsResult } = require('./services/aestheticsResultGuard');
-    const ensured = ensureAestheticsResult(
-      { feedback, score, is_passed: rawResult.is_passed },
-      sceneCategory
-    );
-    appendKnowledgeTracesSafe(db, userId, injected.ids, { module: 'aesthetic', action: 'analyzed' });
-    return res.json({
-      success: true,
-      result: {
-        feedback: ensured.feedback,
-        score: ensured.score,
-        is_passed: ensured.is_passed,
-      },
-      source: ensured.repaired ? 'dify_repaired' : 'dify',
-      knowledgeReminder: injected.reminder,
-      knowledgeSynced: injected.syncedCount,
-      knowledgeUsed: injected.usedCount,
-    });
+    return res.json(await runAnalyze());
   } catch (error) {
-    try { return await runFallback(error.message); }
-    catch (fallbackError) {
-      console.error('[Aesthetics] LLM fallback also failed:', fallbackError.message);
-      return res.status(502).json({ success: false, error: '高阶审美研判服务暂时不可用' });
-    }
+    return res.status(error?.statusCode || 502).json({
+      success: false,
+      errorCode: error?.errorCode || 'AESTHETICS_UPSTREAM_FAILED',
+      ...(error?.retryAfterSec ? { retryAfterSec: error.retryAfterSec } : {}),
+      error: sanitizeUpstreamErrorMessage(error?.message, '高阶审美研判服务暂时不可用'),
+    });
   }
 });
 // 上传书籍/材料并提取驭人术知识点（PDF/TXT）
@@ -13054,7 +13411,7 @@ app.post('/api/media/assets/:assetId/process', async (req, res) => {
 app.get('/api/tasks', (req, res) => {
   try {
     const taskQueue = require('./services/taskQueue');
-    res.json({ success: true, tasks: taskQueue.getPublicTasks() });
+    res.json({ success: true, tasks: taskQueue.getPublicTasks(req.auth?.userId) });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
   }
@@ -13064,9 +13421,7 @@ app.get('/api/tasks', (req, res) => {
 app.get('/api/tasks/:taskId', (req, res) => {
   try {
     const taskQueue = require('./services/taskQueue');
-    const userId = speakingSceneService.normalizeUserId(req.query.userId || req.body?.userId);
-    const hasUserId = Boolean(req.query.userId || req.body?.userId);
-    const task = taskQueue.getPublicTask(req.params.taskId, hasUserId ? userId : undefined);
+    const task = taskQueue.getPublicTask(req.params.taskId, req.auth?.userId);
     if (!task) {
       return res.status(404).json({ success: false, error: '任务不存在或已过期' });
     }
@@ -13079,11 +13434,7 @@ app.get('/api/tasks/:taskId', (req, res) => {
 app.delete('/api/tasks/:taskId', (req, res) => {
   try {
     const taskQueue = require('./services/taskQueue');
-    const rawUserId = req.query.userId || req.body?.userId;
-    const result = taskQueue.deletePublicTask(
-      req.params.taskId,
-      rawUserId ? speakingSceneService.normalizeUserId(rawUserId) : undefined,
-    );
+    const result = taskQueue.deletePublicTask(req.params.taskId, req.auth?.userId);
     if (!result.ok) {
       return res.status(result.code).json({
         success: false,
@@ -13099,7 +13450,7 @@ app.delete('/api/tasks/:taskId', (req, res) => {
 app.post('/api/tasks/clear-finished', (req, res) => {
   try {
     const taskQueue = require('./services/taskQueue');
-    const result = taskQueue.clearFinishedTasks();
+    const result = taskQueue.clearFinishedTasks(req.auth?.userId);
     res.json({ success: true, deleted: result.deleted });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });

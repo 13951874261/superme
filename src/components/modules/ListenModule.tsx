@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef, memo } from 'react';
+import React, { useState, useEffect, useCallback, useRef, memo, lazy, Suspense } from 'react';
 import MarkdownRenderer from '../MarkdownRenderer';
 import { 
   BookOpen, 
@@ -31,10 +31,12 @@ import {
 } from 'lucide-react';
 import { fetchInsightFeedback, fetchInsightCasePool, submitInsightCaseBackfill, uploadMaterialToKB, extractListenKnowledgeDraft } from '../../services/difyAPI';
 import { playClick, playSwitch, playUpload, playReveal, playSuccess } from '../../utils/soundEffects';
-import InsightMindMap from './insight/InsightMindMap';
 import InsightScriptReadonlyView from './insight/InsightScriptReadonlyView';
-import BookTheoryPanel from '../books/BookTheoryPanel';
-import { buildInsightMindMap, type InsightMindMapNode } from '../../utils/insightMindMapBuilder';
+import { type InsightMindMapNode } from '../../utils/insightMindMapBuilder';
+import { buildInsightMindMap } from '../../utils/insightMindMapBuilder';
+
+const InsightMindMap = lazy(() => import('./insight/InsightMindMap'));
+const BookTheoryPanel = lazy(() => import('../books/BookTheoryPanel'));
 import {
   DEFAULT_THEORY_DATA,
   buildUnifiedTheoryMindMapTree,
@@ -49,7 +51,6 @@ import {
   makeMindMapFilename,
   svgToPngBlob,
 } from '../../utils/mindMapExport';
-import { downloadInsightDocx } from '../../utils/insightWordExport';
 import { useTask } from '../TaskContext';
 import { notifyBackgroundHandoff } from '../../utils/backgroundHandoff';
 import { showError } from '../Toast';
@@ -203,6 +204,7 @@ function ListenModuleComponent({ selectedDate }: ListenModuleProps) {
         staticData: DEFAULT_THEORY_DATA,
         materialDrafts: mountedMaterials,
       });
+      const { downloadInsightDocx } = await import('../../utils/insightWordExport');
       await downloadInsightDocx({
         title: '听读 理论框架与素材合集',
         tree: unifiedTree,
@@ -344,6 +346,9 @@ function ListenModuleComponent({ selectedDate }: ListenModuleProps) {
       const decided = nextInsightPoolAction(mode, poolCursorRef.current, cases.length);
       if (decided.action === 'backfill') {
         await requestBackfill(category, cases.length);
+        if (mode === 'enter' && gen === loadGenRef.current) {
+          applyPlainScenario(FALLBACK_SCENARIOS[category], category);
+        }
         return;
       }
       if (gen !== loadGenRef.current) return;
@@ -352,7 +357,9 @@ function ListenModuleComponent({ selectedDate }: ListenModuleProps) {
       applyScenarioResult(cases[decided.cursor]);
     } catch (error) {
       console.warn('[ListenModule] 日池不可用', error);
-      if (mode === 'refresh' && gen === loadGenRef.current) {
+      if (mode === 'enter' && gen === loadGenRef.current) {
+        applyPlainScenario(FALLBACK_SCENARIOS[category], category);
+      } else if (mode === 'refresh' && gen === loadGenRef.current) {
         try { await requestBackfill(category, 0); } catch { /* 保持当前案例 */ }
       }
     } finally {
@@ -488,6 +495,9 @@ function ListenModuleComponent({ selectedDate }: ListenModuleProps) {
   // 一键填充高质量演示数据，方便快速体验 Dify
   const handleQuickFill = () => {
     playClick();
+    if (!currentDraft) {
+      applyPlainScenario(FALLBACK_SCENARIOS[activeCategory], activeCategory);
+    }
     setAnalysisForm({
       socialLevel: '正科级中层主管，在部门内部拥有绝对话语权但受副局长压制。',
       innerLevel: '城府极深，善于使用借刀杀人和同僚施压等隐蔽管理手段。',
@@ -794,6 +804,7 @@ function ListenModuleComponent({ selectedDate }: ListenModuleProps) {
         pngBlob = undefined;
       }
     }
+    const { downloadInsightDocx } = await import('../../utils/insightWordExport');
     await downloadInsightDocx({
       title: '洞察导图',
       tree: mindMap,
@@ -861,7 +872,11 @@ function ListenModuleComponent({ selectedDate }: ListenModuleProps) {
                 <button role="tab" aria-selected={theorySource === 'builtin'} onClick={() => setTheorySource('builtin')} className={`rounded-lg px-2 py-1.5 text-xs font-bold ${theorySource === 'builtin' ? 'bg-white text-indigo-600 shadow-xs' : 'text-slate-500'}`}>内置理论</button>
                 <button role="tab" aria-selected={theorySource === 'books'} onClick={() => setTheorySource('books')} className={`rounded-lg px-2 py-1.5 text-xs font-bold ${theorySource === 'books' ? 'bg-white text-indigo-600 shadow-xs' : 'text-slate-500'}`}>我的书籍</button>
               </div>}
-              {bookFeatureEnabled && theorySource === 'books' ? <BookTheoryPanel /> : <>
+              {bookFeatureEnabled && theorySource === 'books' ? (
+                <Suspense fallback={<div className="flex h-[200px] items-center justify-center text-xs text-slate-400">正在加载视图…</div>}>
+                  <BookTheoryPanel />
+                </Suspense>
+              ) : <>
               {/* 控制操作栏 */}
               <div className="flex items-center justify-between gap-2 p-2 bg-slate-50 border border-slate-200 rounded-xl">
                 <div className="flex items-center gap-1">
@@ -938,13 +953,15 @@ function ListenModuleComponent({ selectedDate }: ListenModuleProps) {
               {theoryViewMode === 'mindmap' ? (
                 <div className="space-y-2">
                   <div className="h-[460px] border border-slate-800 rounded-xl overflow-hidden shadow-inner relative bg-[#0f172a]">
-                    <InsightMindMap
-                      data={buildUnifiedTheoryMindMapTree({
-                        staticData: DEFAULT_THEORY_DATA,
-                        materialDrafts: mountedMaterials,
-                      })}
-                      svgRef={theoryMindMapSvgRef}
-                    />
+                    <Suspense fallback={<div className="flex h-full items-center justify-center text-xs text-slate-400">正在加载视图…</div>}>
+                      <InsightMindMap
+                        data={buildUnifiedTheoryMindMapTree({
+                          staticData: DEFAULT_THEORY_DATA,
+                          materialDrafts: mountedMaterials,
+                        })}
+                        svgRef={theoryMindMapSvgRef}
+                      />
+                    </Suspense>
                     <div className="absolute bottom-2 right-2 text-[10px] bg-slate-900/80 text-amber-300 px-2 py-0.5 rounded border border-slate-700 pointer-events-none">
                       可滚轮缩放 / 拖拽平移 / 点击节点折叠
                     </div>
@@ -1499,7 +1516,7 @@ function ListenModuleComponent({ selectedDate }: ListenModuleProps) {
 
               <div className="md:col-span-3 border-t border-slate-100 pt-3 flex justify-between items-center gap-3">
                 <span className="text-xs text-slate-400">
-                  {submitNotice || '请确保各维度均已理顺，准备提交给导师审核。'}
+                  {submitNotice || (!currentDraft ? '当前暂无可用案例，可先点击「模拟一键侧写」载入内置案例。' : '请确保各维度均已理顺，准备提交给导师审核。')}
                 </span>
                 <div className="flex items-center gap-2 shrink-0">
                   {submitNotice && (
@@ -1512,9 +1529,11 @@ function ListenModuleComponent({ selectedDate }: ListenModuleProps) {
                     </button>
                   )}
                 <button
+                  type="button"
                   onClick={handleSubmit}
                   disabled={isSubmitting || isLoadingScenario || !!pendingInsightTaskId || !currentDraft}
-                  className="bg-[var(--color-brand)] hover:bg-[var(--color-brand-hover)] text-white font-extrabold px-6 py-3 rounded-xl text-xs transition-all flex items-center gap-2 active:scale-98 shadow-sm"
+                  title={!currentDraft ? '当前暂无可用案例，请先等待案例加载或点击模拟一键侧写' : undefined}
+                  className="bg-[var(--color-brand)] hover:bg-[var(--color-brand-hover)] text-white font-extrabold px-6 py-3 rounded-xl text-xs transition-all flex items-center gap-2 active:scale-98 shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {isSubmitting || pendingInsightTaskId ? (
                     <>
@@ -1621,7 +1640,11 @@ function ListenModuleComponent({ selectedDate }: ListenModuleProps) {
                     </button>
                   </div>
                 </div>
-                {mindMapOpen && <InsightMindMap data={mindMap} svgRef={mindMapSvgRef} />}
+                {mindMapOpen && (
+                  <Suspense fallback={<div className="flex h-[240px] items-center justify-center text-xs text-slate-400">正在加载视图…</div>}>
+                    <InsightMindMap data={mindMap} svgRef={mindMapSvgRef} />
+                  </Suspense>
+                )}
               </div>
             )}
 

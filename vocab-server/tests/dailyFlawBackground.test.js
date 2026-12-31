@@ -39,12 +39,19 @@ function mount(t, route, options = {}) {
   let userId = 'user-a';
   const requests = [], tasks = [], notices = [], states = [], refs = [], effects = [];
   let stateIndex = 0, refIndex = 0, effectIndex = 0, updates = 0;
+  const sessionController = new AbortController();
+  const authStub = {
+    AUTH_REQUIRED_EVENT: 'auth-required',
+    getSessionSignal: () => sessionController.signal,
+    isSessionAborted: () => sessionController.signal.aborted,
+  };
   const api = load('src/services/dailyPackAPI.ts', {
     '../utils/profileHelper': { getAppUserId: () => userId, getInjectedUserCurrentProfile: () => 'profile' },
     './vocabAPI': { getAllWords: () => options.words || Promise.resolve([]) },
     '../utils/perfSlaTelemetry': { recordL1Response() {} },
+    './authAPI': authStub,
   }, {
-    window: { setTimeout, clearTimeout },
+    window: { setTimeout, clearTimeout, dispatchEvent() {} },
     fetch: (url, init) => {
       const body = JSON.parse(init.body);
       requests.push({ url, body, at: Date.now() });
@@ -77,6 +84,7 @@ function mount(t, route, options = {}) {
     react: { ...react, default: react },
     'lucide-react': Object.fromEntries(['BookOpen', 'RefreshCw', 'Loader2', 'AlertTriangle', 'CheckCircle2'].map((name) => [name, name])),
     '../../services/dailyPackAPI': api,
+    '../../services/authAPI': authStub,
     '../../utils/profileHelper': { getAppUserId: () => userId },
     '../../hooks/useVocabCollect': { useVocabCollect: () => ({ hydrateFromEntries() {}, getCollectingZone() {}, getQueuedZone() {}, getStoredCategory() {} }) },
     '../../services/vocabAPI': { lookupVocabWords: async () => [] },

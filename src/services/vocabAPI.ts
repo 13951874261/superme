@@ -584,20 +584,34 @@ export async function getVocabByWord(word: string): Promise<VocabEntry | null> {
   return res?.items?.[0] || null;
 }
 
-/** 批量点查词条（单次上限 100，按账号隔离） */
-export async function lookupVocabWords(words: string[]): Promise<VocabEntry[]> {
+/** 批量点查词条（单次上限 100，按账号隔离；同屏并发自动去重合并） */
+export async function lookupVocabWords(
+  words: string[],
+  options?: { includePayload?: boolean },
+): Promise<VocabEntry[]> {
   const validWords = Array.from(
     new Set(words.map((w) => (typeof w === 'string' ? w.trim() : '')).filter(Boolean))
   ).slice(0, 100);
   if (validWords.length === 0) return [];
   const uid = getAppUserId();
-  const res = await request<{ items: VocabEntry[] }>('/lookup', {
-    method: 'POST',
-    body: JSON.stringify({ words: validWords, userId: uid }),
-    timeoutMs: 10000,
-    silent: true,
+  const includePayload = options?.includePayload === true;
+  const dedupeKey = `lookup:${uid}:${includePayload ? 'full' : 'light'}:${validWords
+    .map((w) => w.toLowerCase())
+    .sort()
+    .join('\u001f')}`;
+  return vocabRequestDeduper.run(dedupeKey, async () => {
+    const res = await request<{ items: VocabEntry[] }>('/lookup', {
+      method: 'POST',
+      body: JSON.stringify({
+        words: validWords,
+        userId: uid,
+        ...(includePayload ? { includePayload: true } : {}),
+      }),
+      timeoutMs: 10000,
+      silent: true,
+    });
+    return res?.items || [];
   });
-  return res?.items || [];
 }
 
 export async function getVocabPage(

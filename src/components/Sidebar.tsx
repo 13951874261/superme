@@ -16,6 +16,7 @@ import { saveCareerPathForAccount } from '../utils/profileHelper';
 import { THEME_CHANGED_EVENT, readCurrentTheme } from '../utils/currentTheme';
 import { fetchUserTheme } from '../services/dailyPackAPI';
 import { getAppUserId } from '../utils/profileHelper';
+import { habitsStorageKey } from '../utils/accountStorage';
 import { fetchHabitsForMonth, saveHabitsForDate, type HabitState } from '../services/habitsAPI';
 import { showWarning } from './Toast';
 
@@ -84,9 +85,7 @@ const EMPTY_HABITS: HabitState = {
 };
 
 function getHabitsStorageKey(dateStr: string, userId = getAppUserId()): string | null {
-  const uid = String(userId || '').trim();
-  if (!uid) return null;
-  return `superme_habits_${uid}_${dateStr}`;
+  return habitsStorageKey(userId, dateStr);
 }
 
 function normalizeHabits(raw: unknown): HabitState {

@@ -130,14 +130,14 @@ export default function TexasHoldemModule() {
     if (newState.currentTurnSeat === -1) {
       const afterProgress = progressRound(newState);
       setState(afterProgress);
-      setLogs(prev => [...prev, ...afterProgress.logs]);
+      setLogs(afterProgress.logs);
       
       if (afterProgress.round === 'showdown') {
         handleShowdown(afterProgress);
       }
     } else {
       setState(newState);
-      setLogs(prev => [...prev, ...newState.logs]);
+      setLogs(newState.logs);
     }
   };
 
@@ -148,14 +148,14 @@ export default function TexasHoldemModule() {
     if (newState.currentTurnSeat === -1) {
       const afterProgress = progressRound(newState);
       setState(afterProgress);
-      setLogs(prev => [...prev, ...afterProgress.logs]);
+      setLogs(afterProgress.logs);
       
       if (afterProgress.round === 'showdown') {
         handleShowdown(afterProgress);
       }
     } else {
       setState(newState);
-      setLogs(prev => [...prev, ...newState.logs]);
+      setLogs(newState.logs);
     }
   };
 

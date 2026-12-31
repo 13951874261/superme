@@ -5,6 +5,15 @@
  */
 
 export const LEARN_KEY_PREFIX = 'sa_learn:';
+export const HABITS_KEY_PREFIX = 'superme_habits_';
+const LOGOUT_SESSION_KEYS = ['dify_embed_input_overrides', 'super_agent_user_id'] as const;
+const LOGOUT_SESSION_STORAGE_KEYS = ['dify_embed_iframe_url_v1', 'dify_embed_iframe_url_v2'] as const;
+
+export function habitsStorageKey(userId: string, dateStr: string): string | null {
+  const uid = String(userId || '').trim();
+  if (!uid) return null;
+  return `${HABITS_KEY_PREFIX}${uid}_${dateStr}`;
+}
 
 /** 学习态逻辑名（不含账号前缀） */
 export const LEARNING_LOGICAL_KEYS = [
@@ -160,4 +169,53 @@ export function clearSessionKeysOnSwitch(userId: string): void {
   } catch {
     /* ignore */
   }
+}
+
+function collectStorageKeys(storage: Storage): string[] {
+  const keys: string[] = [];
+  if (typeof storage.length === 'number' && typeof storage.key === 'function') {
+    for (let i = 0; i < storage.length; i += 1) {
+      const k = storage.key(i);
+      if (k !== null) keys.push(k);
+    }
+    return keys;
+  }
+  return Object.keys(storage);
+}
+
+/**
+ * 注销登录时清理当前退出账号的本地学习缓存与会话态，保留整机 PREFERENCE_KEYS。
+ */
+export function clearAccountStorageOnLogout(userId: string): { removedKeys: string[] } {
+  const removedKeys: string[] = [];
+  const uid = String(userId || '').trim();
+  try {
+    const learnPrefix = uid ? `${LEARN_KEY_PREFIX}${uid}:` : '';
+    const habitsPrefix = uid ? `${HABITS_KEY_PREFIX}${uid}_` : '';
+    const keys = collectStorageKeys(localStorage);
+    const toRemove = keys.filter((key) => {
+      if (isPreferenceKey(key)) return false;
+      if (uid && (key.startsWith(learnPrefix) || key.startsWith(habitsPrefix))) return true;
+      return (LOGOUT_SESSION_KEYS as readonly string[]).includes(key);
+    });
+    for (const key of toRemove) {
+      localStorage.removeItem(key);
+      removedKeys.push(key);
+    }
+  } catch {
+    /* ignore storage errors */
+  }
+  if (typeof sessionStorage !== 'undefined') {
+    try {
+      for (const key of LOGOUT_SESSION_STORAGE_KEYS) {
+        if (sessionStorage.getItem(key) !== null) {
+          sessionStorage.removeItem(key);
+          removedKeys.push(key);
+        }
+      }
+    } catch {
+      /* ignore sessionStorage errors */
+    }
+  }
+  return { removedKeys };
 }

@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { Sparkles, Loader2, History, ChevronDown } from 'lucide-react';
 import { getAppUserId } from '../../utils/profileHelper';
+import { ASYNC_AI_HEADERS, resolveAsyncAiResponse } from '../../utils/aiTaskPoller';
 
 interface GrammarPolishTrainerProps {
   initialNotes: string;
@@ -67,18 +68,16 @@ export default function GrammarPolishTrainer({ initialNotes, onNotesChange, user
     try {
       const response = await fetch(`/api/grammar-polish`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
+        headers: ASYNC_AI_HEADERS,
         body: JSON.stringify({
           originalText: targetText,
           userId
         }),
       });
 
-      const data = await response.json();
-      if (!data.success) {
-        throw new Error(data.error || '语法润色失败');
+      const data = await resolveAsyncAiResponse<any>(response, { fallbackError: '语法润色失败' });
+      if (!data?.success) {
+        throw new Error(data?.error || '语法润色失败');
       }
 
       // 组装新记录
@@ -91,7 +90,7 @@ export default function GrammarPolishTrainer({ initialNotes, onNotesChange, user
 
     } catch (err: any) {
       console.error('语法润色请求失败:', err);
-      showToast('分析失败，请稍后重试');
+      showToast(err?.message || '分析失败，请稍后重试');
     } finally {
       setIsPolishing(false);
     }

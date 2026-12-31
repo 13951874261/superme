@@ -1,6 +1,7 @@
 import { getUserWeaknessProfile, getInjectedUserCurrentProfile, injectUserProfileAndTime, interceptOutputText, getAppUserId, getCurrentFormattedTime } from '../utils/profileHelper';
 import { learnSet } from '../utils/learnLocal';
 import { recordL3Response, recordL4TaskEnqueue } from '../utils/perfSlaTelemetry';
+import { ASYNC_AI_HEADERS, resolveAsyncAiResponse } from '../utils/aiTaskPoller';
 import {
   extractKeywordsFromText,
   generateScenarioMapping,
@@ -914,9 +915,7 @@ export async function runEnglishWriteReview(userText: string, mailIntent: string
   try {
     const res = await fetch('/api/dify/write-review', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
+      headers: ASYNC_AI_HEADERS,
       body: JSON.stringify({
         user_text: userText,
         mail_intent: mailIntent,
@@ -926,11 +925,11 @@ export async function runEnglishWriteReview(userText: string, mailIntent: string
       }),
     });
 
+    const data = await resolveAsyncAiResponse<any>(res, { fallbackError: '后端批阅代理接口异常' });
     const durationMs = Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data.success) {
+    if (!data?.success) {
       recordL3Response('English Write Review', durationMs, false);
-      throw new Error(data.error || data.message || '后端批阅代理接口异常');
+      throw new Error(data?.error || data?.message || '后端批阅代理接口异常');
     }
 
     interceptOutputText(data);
@@ -1945,11 +1944,11 @@ export async function runCognitivePenetrationEngine(inputs: CognitivePenetration
   const profileInputs = injectUserProfileAndTime(inputs as any);
   const res = await fetch('/api/read/penetration/analyze', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: ASYNC_AI_HEADERS,
     body: JSON.stringify({ ...profileInputs, userId }),
   });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data?.error || 'Cognitive Penetration Engine 请求失败');
+  const data = await resolveAsyncAiResponse<any>(res, { fallbackError: 'Cognitive Penetration Engine 请求失败' });
+  if (!data?.result) throw new Error(data?.error || 'Cognitive Penetration Engine 请求失败');
   return data.result as CognitivePenetrationResult;
 }
 
@@ -2158,18 +2157,22 @@ export async function startGameTheorySession(
   payload: GameTheorySessionConfig,
   userId = getAppUserId()
 ): Promise<GameTheorySessionState> {
-  const data = await requestGameTheorySession<{ session: GameTheorySessionState }>(
-    '/api/game-theory/session/start',
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        ...payload,
-        userId,
-        user_current_profile: getInjectedUserCurrentProfile(),
-      }),
-    }
+  const res = await fetch('/api/game-theory/session/start', {
+    method: 'POST',
+    headers: ASYNC_AI_HEADERS,
+    body: JSON.stringify({
+      ...payload,
+      userId,
+      user_current_profile: getInjectedUserCurrentProfile(),
+    }),
+  });
+  const data = await resolveAsyncAiResponse<{ success?: boolean; session?: GameTheorySessionState; error?: string }>(
+    res,
+    { fallbackError: '启动多人博弈会话失败' },
   );
+  if (!data?.session) {
+    throw new GameTheorySessionApiError(data?.error || '启动多人博弈会话失败');
+  }
   return data.session;
 }
 
@@ -2299,15 +2302,14 @@ export async function runCognitiveAscension(
 ): Promise<CognitiveAscensionResult> {
   const res = await fetch('/api/game-theory/ascension', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: ASYNC_AI_HEADERS,
     body: JSON.stringify({
       ...inputs,
       user_current_profile: getInjectedUserCurrentProfile(),
       userId,
     }),
   });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data?.error || '深度研判请求失败，请检查后端');
+  const data = await resolveAsyncAiResponse<any>(res, { fallbackError: '深度研判请求失败，请检查后端' });
   if (!data?.result) throw new Error(data?.error || '深度研判结果为空，请稍后重试');
   return data.result as CognitiveAscensionResult;
 }

@@ -725,15 +725,18 @@ function isTransientDifyFetchError(err) {
   return /fetch failed|Failed to fetch|NetworkError|Load failed|ECONNRESET|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|UND_ERR|socket hang up/i.test(`${msg} ${code}`);
 }
 
-/** 禁止把 Node/undici 的 fetch failed 原文写入 daily_packs.error_message */
+/** 禁止把 Node/undici 的 fetch failed 原文或 JSON 解析原文写入 daily_packs.error_message */
 function formatWakeupDifyFetchError(err) {
   if (err == null || err === '') return null;
   const raw = String(err instanceof Error ? err.message : err).trim() || '未知错误';
-  if (/唤醒服务暂时连不上/.test(raw)) return raw;
+  if (/唤醒服务暂时连不上|今日唤醒返回格式异常/.test(raw)) return raw;
   if (isTransientDifyFetchError(err) || isTransientDifyFetchError(raw)) {
     const code = (err && err.cause && err.cause.code) || (err && err.code) || '';
     const suffix = code ? `（${code}）` : '';
     return `唤醒服务暂时连不上${suffix}，请稍后点「立即生成」重试`;
+  }
+  if (/Unexpected end of JSON input|LLM did not return JSON|Unexpected token.*JSON|SyntaxError/i.test(raw)) {
+    return '今日唤醒返回格式异常，请稍后点「立即生成」重试';
   }
   return raw;
 }
@@ -763,9 +766,11 @@ async function callWakeupWorkflow({ theme, userId, historyExclude = '', userCurr
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data?.message || data?.error || `Dify HTTP ${res.status}`);
+      const { assertDifyWorkflowSucceeded } = require('./difyResponseGuard');
+      const { extractJsonObject } = require('./openaiCompatLlm');
+      assertDifyWorkflowSucceeded(data, '每日唤醒');
       const raw = data?.data?.outputs?.wakeup_json ?? data?.data?.outputs?.result ?? data?.answer ?? '';
-      const clean = String(raw).replace(/```json/g, '').replace(/```/g, '').trim();
-      return JSON.parse(clean);
+      return extractJsonObject(raw);
     } catch (err) {
       lastErr = err;
       if (attempt < WAKEUP_DIFY_FETCH_ATTEMPTS && isTransientDifyFetchError(err)) {
@@ -1035,17 +1040,23 @@ function serializeDailyPack(row, currentTheme) {
     };
   }
   const packTheme = String(row.theme || '').trim();
+  const { safeJsonParse } = require('./difyResponseGuard');
+  const parsedWakeup = row.wakeup_json ? safeJsonParse(row.wakeup_json, null) : null;
+  const parsedFlaw = row.flaw_vocab_json ? safeJsonParse(row.flaw_vocab_json, null) : null;
+  const corrupted = Boolean((row.wakeup_json && !parsedWakeup) || (row.flaw_vocab_json && !parsedFlaw));
   return {
     success: true,
     packDate: row.pack_date,
     theme: packTheme,
     currentTheme: current || packTheme,
     stale: Boolean(current && packTheme && current !== packTheme),
-    status: row.status,
+    status: corrupted ? 'failed' : row.status,
     source: row.source,
-    errorMessage: formatWakeupDifyFetchError(row.error_message) || row.error_message || null,
-    wakeup: row.wakeup_json ? normalizeWakeupPayload(JSON.parse(row.wakeup_json), row.theme) : null,
-    flawVocab: row.flaw_vocab_json ? JSON.parse(row.flaw_vocab_json) : null,
+    errorMessage: corrupted
+      ? '今日唤醒缓存格式异常，请点「立即生成」重新生成'
+      : (formatWakeupDifyFetchError(row.error_message) || row.error_message || null),
+    wakeup: parsedWakeup ? normalizeWakeupPayload(parsedWakeup, row.theme) : null,
+    flawVocab: Array.isArray(parsedFlaw) ? parsedFlaw : null,
   };
 }
 

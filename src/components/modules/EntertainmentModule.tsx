@@ -20,6 +20,7 @@ import { getAppUserId, injectUserProfileAndTime } from '../../utils/profileHelpe
 
 import { AESTHETICS_RULES_MIN, evaluateRulesTipQuality, ensureMinRules, nextSelectedAfterDailyPush } from '../../utils/aestheticsRulesTips';
 import { ensureAestheticsResult } from '../../utils/aestheticsResultGuard';
+import { ASYNC_AI_HEADERS, resolveAsyncAiResponse } from '../../utils/aiTaskPoller';
 import { showError, showWarning } from '../Toast';
 
 
@@ -250,6 +251,8 @@ export default function EntertainmentModule() {
 
   const [difyFeedback, setDifyFeedback] = useState<any>(null);
 
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
+
   const [showSuccessBadge, setShowSuccessBadge] = useState(false);
 
   const [scanStep, setScanStep] = useState(0);
@@ -447,6 +450,8 @@ export default function EntertainmentModule() {
 
     setDifyFeedback(null);
 
+    setAnalysisError(null);
+
     setScanStep(0);
 
     
@@ -463,16 +468,22 @@ export default function EntertainmentModule() {
 
     try {
 
-            const res = await fetch('/api/aesthetics/analyze', {
+      const res = await fetch('/api/aesthetics/analyze', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: ASYNC_AI_HEADERS,
         body: JSON.stringify({
           scene_category: getDifySceneCategory(selectedScenario.id),
           user_response: response,
           userId: getAppUserId(),
         }),
       });
-      const data = await res.json();
+      const data = await resolveAsyncAiResponse<any>(res, {
+        fallbackError: '高阶审美研判服务暂时不可用，请稍后重试',
+      });
+      if (!data?.success || !data?.result) {
+        const msg = data?.error || '高阶审美研判服务暂时不可用，请稍后重试';
+        throw new Error(msg);
+      }
       if (data?.success && data?.result) {
         const sceneCategory = getDifySceneCategory(selectedScenario.id);
         const ensured = ensureAestheticsResult(data.result, sceneCategory);
@@ -488,16 +499,20 @@ export default function EntertainmentModule() {
         } else {
           triggerWarning();
         }
-      } else {
-        throw new Error(data?.error || '分析服务响应异常');
       }
     } catch (e) {
 
       console.error("研判系统异常:", e);
 
+      const errMsg = e instanceof Error && e.message.trim()
+        ? e.message.trim()
+        : '分析失败，请检查网络后重试；若仍失败，请联系管理员';
+
+      setAnalysisError(errMsg);
+
       triggerWarning();
 
-      showError("分析失败，请检查网络后重试；若仍失败，请联系管理员");
+      showError(errMsg);
 
     } finally {
 
@@ -1353,6 +1368,25 @@ export default function EntertainmentModule() {
                       提交社交指数量化分析
 
                     </button>
+
+                    {analysisError && !isVerifying && (
+                      <div
+                        role="alert"
+                        className="bg-rose-50 border border-rose-200 text-rose-700 rounded-lg p-3.5 text-xs flex items-center justify-between gap-3"
+                      >
+                        <div className="flex items-start gap-2 min-w-0">
+                          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-500" />
+                          <span className="leading-relaxed break-words">{analysisError}</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleAnalyze}
+                          className="shrink-0 px-3 py-1.5 rounded-md bg-white border border-rose-200 text-rose-700 font-bold hover:bg-rose-100 transition-colors cursor-pointer"
+                        >
+                          重新分析
+                        </button>
+                      </div>
+                    )}
 
                     {difyFeedback && (
 

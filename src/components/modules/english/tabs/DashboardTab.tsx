@@ -436,11 +436,11 @@ export default function DashboardTab() {
         return;
       }
 
-      // 分批批量点查生词库（每批最多 100 词）
+      // 分批批量点查生词库（每批最多 100 词，一次取回完整 payload 消除 N+1）
       const matchedEntries: any[] = [];
       for (let i = 0; i < extractedKeyList.length; i += 100) {
         const batch = extractedKeyList.slice(i, i + 100);
-        const res = await lookupVocabWords(batch);
+        const res = await lookupVocabWords(batch, { includePayload: true });
         if (Array.isArray(res)) {
           matchedEntries.push(...res);
         }
@@ -451,10 +451,11 @@ export default function DashboardTab() {
         return;
       }
 
-      // 对命中的生词按需补全 payload 详情
+      // 仅对旧后端返回的轻量条目（_light === true）兜底单条补全
       const detailedEntries = await Promise.all(
         matchedEntries.map(async (item) => {
           if (!item?.id) return item;
+          if (item._light !== true && item.payload !== undefined) return item;
           try {
             return await getVocabItem(item.id);
           } catch {

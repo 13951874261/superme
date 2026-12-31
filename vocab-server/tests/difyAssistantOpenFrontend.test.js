@@ -75,7 +75,9 @@ assert.doesNotMatch(
   /iframeRef\.current\.src = url/,
   '禁止隐藏预加载 iframe 去打 Dify（会污染同源 conversationIdInfo）'
 );
-assert.match(chatbot, /dify_embed_iframe_url_v1|readCachedDifyIframeUrl/, '必须缓存已验证的 iframe URL作为网络失败兜底');
+assert.match(chatbot, /dify_embed_iframe_url_v2/, '必须使用新版本 iframe 缓存，隔离旧应用 token');
+assert.match(chatbot, /DIFY_IFRAME_URL_LEGACY_KEYS/, '必须主动清理旧版本 iframe 缓存');
+assert.match(chatbot, /isCurrentDifyIframeUrl/, '缓存 URL 必须校验当前 Dify origin 和 token');
 assert.match(frame, /loading=["']eager["']/, 'iframe 必须 eager 加载，避免浏览器把后台助手当成懒加载');
 assert.doesNotMatch(frame, /readCachedDifyIframeUrl/, '刷新不能用旧 URL 抢先创建空会话');
 assert.doesNotMatch(chatbot, /if \(cached\) \{\s*void fetchFresh\(\);\s*return cached;/, '最新会话查询必须作用于当前 iframe');

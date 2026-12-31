@@ -1,4 +1,5 @@
 const crypto = require('crypto');
+const { runWithResilience } = require('./upstreamAiClient');
 
 const RETENTION_DAYS = 7;
 const DEFAULT_SCOPE = 'mixed';
@@ -412,31 +413,43 @@ async function generateWithDify({
   const doFetch = fetchImpl || fetch;
   const controller = new AbortController();
   const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  if (timer) timer.unref?.();
   try {
-    const response = await doFetch(`${baseUrl.replace(/\/$/, '')}/workflows/run`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
-      signal: controller.signal,
-      body: JSON.stringify({
-        inputs: {
-          scene_scope: scope || DEFAULT_SCOPE,
-          preferred_context: context || '政商务与日常社交并行',
-          difficulty: difficulty || 'advanced',
-          avoid_topics: recentKeys.join(', '),
-          user_profile: userProfile || '',
-          generation_request: '生成一个新的高阶审美与社交博弈实操情境'
-        },
-        response_mode: 'blocking',
-        user: 'aesthetic-generator'
-      })
+    return await runWithResilience({
+      channel: 'dify:aesthetics_push',
+      pool: 'background',
+      label: '审美推送生成',
+      fn: async () => {
+        const response = await doFetch(`${baseUrl.replace(/\/$/, '')}/workflows/run`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            inputs: {
+              scene_scope: scope || DEFAULT_SCOPE,
+              preferred_context: context || '政商务与日常社交并行',
+              difficulty: difficulty || 'advanced',
+              avoid_topics: recentKeys.join(', '),
+              user_profile: userProfile || '',
+              generation_request: '生成一个新的高阶审美与社交博弈实操情境'
+            },
+            response_mode: 'blocking',
+            user: 'aesthetic-generator'
+          })
+        });
+        if (!response.ok) {
+          const err = new Error(`Dify HTTP ${response.status}`);
+          err.statusCode = response.status;
+          throw err;
+        }
+        const payload = await response.json();
+        const output = payload?.data?.outputs?.scenario_json
+          ?? payload?.data?.outputs?.text
+          ?? payload?.data?.outputs?.result;
+        const scenario = parseScenario(output);
+        return isValidScenario(scenario) ? normalizeScenario(scenario) : null;
+      },
     });
-    if (!response.ok) throw new Error(`Dify HTTP ${response.status}`);
-    const payload = await response.json();
-    const output = payload?.data?.outputs?.scenario_json
-      ?? payload?.data?.outputs?.text
-      ?? payload?.data?.outputs?.result;
-    const scenario = parseScenario(output);
-    return isValidScenario(scenario) ? normalizeScenario(scenario) : null;
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -475,10 +488,14 @@ function initAestheticsPushTables(db) {
   db.prepare('CREATE INDEX IF NOT EXISTS idx_aesthetics_push_user_created ON daily_aesthetics_pushes(user_id, created_at)').run();
 }
 
-function createService({ db, apiKey, baseUrl, fetchImpl, syncBudgetMs }) {
+function createService({ db, apiKey, baseUrl, fetchImpl, syncBudgetMs, swr }) {
   const getRecent = db.prepare('SELECT scenario_json FROM daily_aesthetics_pushes WHERE user_id = ? AND push_date >= date(?, ?) ORDER BY created_at DESC');
   const save = db.prepare('INSERT INTO daily_aesthetics_pushes (id, user_id, push_date, scenario_json, created_at) VALUES (?, ?, ?, ?, ?)');
   const inflight = new Map();
+  const readyBuffer = new Map();
+  const swrEnabled = typeof swr === 'boolean'
+    ? swr
+    : (process.env.ENABLE_AESTHETICS_PUSH_SWR !== '0' && typeof syncBudgetMs !== 'number');
   const resolvedBudgetMs = typeof syncBudgetMs === 'number'
     ? syncBudgetMs
     : (fetchImpl ? 0 : Number(process.env.PUSH_SYNC_BUDGET_MS || 2500));
@@ -499,10 +516,75 @@ function createService({ db, apiKey, baseUrl, fetchImpl, syncBudgetMs }) {
     }
   }
 
+  function scheduleBackgroundWarm({ userId, recentKeys, scope, context, difficulty, userProfile }) {
+    if (!apiKey) return false;
+    if (inflight.has(userId)) return true;
+    const genPromise = (async () => {
+      try {
+        const scenario = await generateWithDify({ apiKey, baseUrl, recentKeys, scope, context, difficulty, userProfile, fetchImpl });
+        if (!scenario || recentKeys.includes(scenario.dedupe_key)) return null;
+        const buf = readyBuffer.get(userId) || [];
+        if (buf.some((item) => item.dedupe_key === scenario.dedupe_key)) return null;
+        buf.push(scenario);
+        if (buf.length > 5) buf.splice(0, buf.length - 5);
+        readyBuffer.set(userId, buf);
+        return scenario;
+      } catch (error) {
+        console.warn('[Aesthetics Push] Dify generation failed:', error.message);
+        return null;
+      }
+    })().finally(() => {
+      if (inflight.get(userId) === genPromise) inflight.delete(userId);
+    });
+    inflight.set(userId, genPromise);
+    genPromise.catch(() => {});
+    return true;
+  }
+
   async function getDailyPush({ userId = 'default-user', force = false, scope, context, difficulty, userProfile } = {}) {
     const pushDate = todayInShanghai();
     const recentRows = getRecent.all(userId, pushDate, `-${RETENTION_DAYS} days`);
     const recentKeys = recentRows.map((row) => parseScenario(row.scenario_json)?.dedupe_key).filter(Boolean);
+
+    if (swrEnabled) {
+      const buf = readyBuffer.get(userId) || [];
+      const recentSet = new Set(recentKeys);
+      const hitIdx = buf.findIndex((item) => !recentSet.has(item.dedupe_key));
+      if (hitIdx >= 0) {
+        const [scenario] = buf.splice(hitIdx, 1);
+        readyBuffer.set(userId, buf);
+        save.run(crypto.randomUUID(), userId, pushDate, JSON.stringify(scenario), Date.now());
+        if (buf.length < 2) {
+          scheduleBackgroundWarm({
+            userId,
+            recentKeys: [...recentKeys, scenario.dedupe_key],
+            scope,
+            context,
+            difficulty,
+            userProfile,
+          });
+        }
+        return { ...scenario, push_date: pushDate, source: 'dify', refreshed: Boolean(force) };
+      }
+
+      const fallback = pickFallback(recentKeys);
+      save.run(crypto.randomUUID(), userId, pushDate, JSON.stringify(fallback), Date.now());
+      const warming = scheduleBackgroundWarm({
+        userId,
+        recentKeys: [...recentKeys, fallback.dedupe_key],
+        scope,
+        context,
+        difficulty,
+        userProfile,
+      });
+      return {
+        ...fallback,
+        push_date: pushDate,
+        source: 'fallback',
+        refreshed: Boolean(force),
+        ...(warming ? { warming: true } : {}),
+      };
+    }
 
     let genPromise;
     if (force) {

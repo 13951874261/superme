@@ -7,7 +7,8 @@ import { showToast } from '../Toast';
 import PronunciationTrainer from './PronunciationTrainer';
 import GrammarPolishTrainer from './GrammarPolishTrainer';
 import { useEnglishContext } from './english/context/EnglishContext';
-import { getTodayDailyPack, regenerateDailyPack, raceDailyPackReady, DAILY_PACK_RACE_MS, WakeupPayload, WakeupWord, buildDailyPackQueryInput, friendlyDailyPackError } from '../../services/dailyPackAPI';
+import { getTodayDailyPack, regenerateDailyPack, raceDailyPackReady, DAILY_PACK_RACE_MS, WakeupPayload, WakeupWord, buildDailyPackQueryInput, friendlyDailyPackError, isDailyPackAbortedError } from '../../services/dailyPackAPI';
+import { isSessionAborted } from '../../services/authAPI';
 import { lookupVocabWords } from '../../services/vocabAPI';
 import { upsertTrainingSession } from '../../services/trainingAPI';
 import { getAppUserId } from '../../utils/profileHelper';
@@ -63,6 +64,8 @@ export default function DailyWakeupModule() {
   
   const startRef = useRef<number | null>(null);
   const timerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   const stopTimer = () => {
     setRunning(false);
@@ -83,7 +86,14 @@ export default function DailyWakeupModule() {
     }, 1000);
   };
 
-  useEffect(() => () => stopTimer(), []);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortControllerRef.current?.abort();
+      stopTimer();
+    };
+  }, []);
 
   const applyPack = (pack: Awaited<ReturnType<typeof getTodayDailyPack>>) => {
     setPackStatus(pack.status);
@@ -109,13 +119,21 @@ export default function DailyWakeupModule() {
   };
 
   const loadTodayPack = async (reason: string) => {
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
     try {
       // D1: 与破绽/生成共用稳定入参，避免空 history 与满 history 两套签名
       const queryInput = await buildDailyPackQueryInput(theme);
-      const pack = await getTodayDailyPack(queryInput);
+      if (!mountedRef.current || controller.signal.aborted || isSessionAborted()) return null;
+      const pack = await getTodayDailyPack(queryInput, getAppUserId(), { signal: controller.signal });
+      if (!mountedRef.current || controller.signal.aborted || isSessionAborted()) return null;
       applyPack(pack);
       return pack;
     } catch (error) {
+      if (isDailyPackAbortedError(error) || controller.signal.aborted || isSessionAborted() || !mountedRef.current) {
+        return null;
+      }
       const msg = friendlyDailyPackError(error instanceof Error ? error.message : '加载失败');
       setNotice(`读取今日包失败：${msg}`);
       return null;
@@ -130,6 +148,7 @@ export default function DailyWakeupModule() {
   useEffect(() => {
     const refreshIfEmpty = () => {
       if (document.visibilityState !== 'visible') return;
+      if (!mountedRef.current || isSessionAborted()) return;
       if (result || loading) return;
       void loadTodayPack('visibility');
     };
@@ -165,8 +184,10 @@ export default function DailyWakeupModule() {
       void refreshStayStats(true);
       void refreshTodaySession();
       const queryInput = await buildDailyPackQueryInput(theme);
+      if (!mountedRef.current || isSessionAborted()) return;
       const first = await regenerateDailyPack('wakeup', queryInput);
-      const raced = await raceDailyPackReady(first, 'wakeup', queryInput);
+      const raced = await raceDailyPackReady(first, 'wakeup', queryInput, getAppUserId(), abortControllerRef.current?.signal);
+      if (!mountedRef.current || isSessionAborted()) return;
       if (raced.kind === 'ready') {
         applyWhenReady(raced.pack);
         return;
@@ -189,10 +210,15 @@ export default function DailyWakeupModule() {
       });
       setPackStatus('generating');
       setNotice(handoffMsg);
-      raced.wait.then(applyWhenReady).catch(() => {});
+      raced.wait.then((pack) => {
+        if (mountedRef.current && !isSessionAborted()) applyWhenReady(pack);
+      }).catch(() => {});
     } catch (error) {
+      if (isDailyPackAbortedError(error) || isSessionAborted() || !mountedRef.current) return;
       const queryInput = await buildDailyPackQueryInput(theme).catch(() => null);
-      const cached = queryInput ? await getTodayDailyPack(queryInput).catch(() => null) : null;
+      if (!mountedRef.current || isSessionAborted()) return;
+      const cached = queryInput ? await getTodayDailyPack(queryInput, getAppUserId(), { signal: abortControllerRef.current?.signal }).catch(() => null) : null;
+      if (!mountedRef.current || isSessionAborted()) return;
       if (cached && applyPack(cached)) {
         startTimer();
         return;

@@ -37,6 +37,8 @@ interface MainContentProps {
   setActiveModule: (m: ModuleType) => void;
   isLocked: boolean;
   onLockTrigger?: () => void;
+  isFocusMode?: boolean;
+  onToggleFocusMode?: () => void;
 }
 
 function MainContentComponent({ 
@@ -44,7 +46,9 @@ function MainContentComponent({
   activeModule, 
   setActiveModule, 
   isLocked,
-  onLockTrigger
+  onLockTrigger,
+  isFocusMode = false,
+  onToggleFocusMode,
 }: MainContentProps) {
   const { setEnglishShellActive } = useEnglishContext();
 
@@ -130,7 +134,7 @@ function MainContentComponent({
 
   return (
     <main id="main-content" className={`flex-1 flex flex-col h-screen overflow-y-auto relative scroll-smooth font-sans transition-colors duration-300 transform-gpu ${bgEnabled ? 'bg-transparent' : 'bg-[#F8F9FA]'}`}>
-      <Header />
+      <Header isFocusMode={isFocusMode} onToggleFocusMode={onToggleFocusMode} />
       
       <div className="px-4 md:px-6 lg:px-8 mx-auto w-full max-w-[1600px] pt-2 pb-24 flex flex-col min-h-full">
         

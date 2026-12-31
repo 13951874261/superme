@@ -9,7 +9,7 @@ import { createTrainingAttempt, submitTrainingFeedback, checkThemeMastery } from
 import { getAppUserId } from '../../../../utils/profileHelper';
 import { playClick, playSuccess, playError, playScan, playPageTurn } from '../../../../utils/soundEffects';
 import { consumeWriteContext } from '../../oralWarRoom/utils';
-import { Copy, Check, Upload, Trash2, BookOpen, Layers, Zap } from 'lucide-react';
+import { Copy, Check, Upload, Trash2, BookOpen, Layers, Zap, Loader2 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   defaultWriteModuleId,
@@ -225,7 +225,11 @@ export default function WriteTab({ variant = 'en' }: { variant?: WriteVariant })
     }
   };
 
+  const challengeLockRef = useRef(false);
+
   const generateChallenge = async () => {
+    if (challengeLockRef.current || isGeneratingChallenge) return;
+    challengeLockRef.current = true;
     setIsGeneratingChallenge(true);
     playScan();
     try {
@@ -250,6 +254,7 @@ export default function WriteTab({ variant = 'en' }: { variant?: WriteVariant })
       playError();
       showNotice('review', '生成失败，请稍后重试', 'error');
     } finally {
+      challengeLockRef.current = false;
       setIsGeneratingChallenge(false);
     }
   };
@@ -588,6 +593,17 @@ ${benchmarkText
                 {isGeneratingChallenge ? '正在生成…' : '获取AI挑战任务'}
               </button>
             </div>
+
+            {/* 生成中进度提示条 */}
+            {isGeneratingChallenge && !challengeText && (
+              <div
+                role="status"
+                className="mb-4 rounded-xl border border-zinc-200 bg-zinc-50 px-3.5 py-2.5 text-xs font-bold text-zinc-700 flex items-center gap-2 shrink-0"
+              >
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#FF5722] shrink-0" />
+                <span>AI 正在生成高管写作挑战任务，请稍候…</span>
+              </div>
+            )}
 
             {/* 任务卡展示：仅在有挑战任务时显示 */}
             {challengeText && (

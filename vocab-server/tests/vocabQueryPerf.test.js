@@ -53,8 +53,8 @@ const lookupRouteBody = lookupRouteMatch[1];
 
 assert.match(
   lookupRouteBody,
-  /WHERE (user_id = \? AND )?word IN \(\$\{placeholders\}\) COLLATE NOCASE/,
-  'lookup route exists with parameterized NOCASE IN query'
+  /WHERE (user_id = \? AND )?word COLLATE NOCASE IN \(\$\{placeholders\}\)/,
+  'lookup route exists with indexed parameterized COLLATE NOCASE IN query'
 );
 
 // 4. 验证 /api/dify/dict-coverage 路由不含 SELECT response_payload，使用 GROUP BY level

@@ -1,6 +1,10 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { AsyncLocalStorage } = require('node:async_hooks');
+
+// 租户上下文：请求内创建的任务自动归属当前登录账号；定时任务等无请求上下文的任务视为系统任务，不对普通账号展示。
+const tenantStore = new AsyncLocalStorage();
 
 class InMemoryTaskQueue {
   constructor() {
@@ -128,6 +132,15 @@ class InMemoryTaskQueue {
    * @param {string} name 任务名称
    * @returns {object}
    */
+  runWithTenant(userId, fn) {
+    const uid = String(userId || '').trim();
+    return tenantStore.run({ userId: uid || null }, fn);
+  }
+
+  currentTenantUserId() {
+    return tenantStore.getStore()?.userId || null;
+  }
+
   createTask(type, name, meta = null) {
     const id = `task_${type}_${crypto.randomBytes(8).toString('hex')}`;
     const task = {
@@ -142,9 +155,11 @@ class InMemoryTaskQueue {
       result: null,
       error: null
     };
-    if (meta && typeof meta === 'object' && meta.userId) {
-      task.userId = String(meta.userId);
-    }
+    const isSystem = Boolean(meta && typeof meta === 'object' && meta.system === true);
+    const ownerId = (meta && typeof meta === 'object' && meta.userId)
+      ? String(meta.userId)
+      : (isSystem ? null : this.currentTenantUserId());
+    if (ownerId) task.userId = ownerId;
     this.tasks.set(id, task);
     this._save(); // 立即持久化
     return task;
@@ -224,14 +239,19 @@ class InMemoryTaskQueue {
     return status === 'completed' || status === 'failed';
   }
 
-  getPublicTasks() {
-    return this.getAllTasks().filter((task) => task.type !== 'speaking_scene');
+  isOwnedBy(task, userId) {
+    const uid = String(userId || '').trim();
+    return Boolean(task && uid && task.userId === uid);
+  }
+
+  // 默认拒绝：无 userId 的调用、无归属（历史/系统）任务一律不可见。
+  getPublicTasks(userId) {
+    return this.getAllTasks().filter((task) => task.type !== 'speaking_scene' && this.isOwnedBy(task, userId));
   }
 
   getPublicTask(id, userId) {
     const task = this.getTask(id);
-    if (task?.type === 'speaking_scene' && (!userId || task.userId !== userId)) return undefined;
-    return task;
+    return this.isOwnedBy(task, userId) ? task : undefined;
   }
 
   deletePublicTask(id, userId) {
@@ -249,10 +269,10 @@ class InMemoryTaskQueue {
     return { ok: true, code: 200 };
   }
 
-  clearFinishedTasks() {
+  clearFinishedTasks(userId) {
     let deleted = 0;
     for (const [id, task] of this.tasks.entries()) {
-      if (this.isFinishedStatus(task.status) && task.type !== 'speaking_scene') {
+      if (this.isFinishedStatus(task.status) && task.type !== 'speaking_scene' && this.isOwnedBy(task, userId)) {
         this.tasks.delete(id);
         deleted += 1;
       }

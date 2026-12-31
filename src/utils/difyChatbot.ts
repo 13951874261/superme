@@ -380,17 +380,40 @@ export async function buildDifyChatbotIframeUrl(options?: {
   return buildIframeUrlWithFallback(userId, options?.forceNew ?? false);
 }
 
-const DIFY_IFRAME_URL_CACHE_KEY = 'dify_embed_iframe_url_v1';
+const DIFY_IFRAME_URL_CACHE_KEY = 'dify_embed_iframe_url_v2';
+const DIFY_IFRAME_URL_LEGACY_KEYS = ['dify_embed_iframe_url_v1'];
 const DIFY_IFRAME_URL_CACHE_MS = 30 * 60 * 1000;
+
+function clearLegacyDifyIframeUrlCache(): void {
+  try {
+    for (const key of DIFY_IFRAME_URL_LEGACY_KEYS) sessionStorage.removeItem(key);
+  } catch {
+    // 缓存不可用不影响 iframe 打开。
+  }
+}
+
+function isCurrentDifyIframeUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    const base = new URL(DIFY_EMBED_BASE_URL);
+    return parsed.origin === base.origin
+      && parsed.pathname === `/chatbot/${DIFY_EMBED_TOKEN}`;
+  } catch {
+    return false;
+  }
+}
 
 export function readCachedDifyIframeUrl(userId = getDifyChatbotUserId()): string {
   try {
+    clearLegacyDifyIframeUrlCache();
     const raw = sessionStorage.getItem(DIFY_IFRAME_URL_CACHE_KEY);
     if (!raw) return '';
     const parsed = JSON.parse(raw) as { userId?: string; url?: string; at?: number };
     if (String(parsed.userId || '') !== String(userId || '')) return '';
-    if (Date.now() - Number(parsed.at || 0) > DIFY_IFRAME_URL_CACHE_MS) return '';
-    return String(parsed.url || '').trim();
+    const cachedAt = Number(parsed.at || 0);
+    if (!Number.isFinite(cachedAt) || cachedAt > Date.now() || Date.now() - cachedAt > DIFY_IFRAME_URL_CACHE_MS) return '';
+    const url = String(parsed.url || '').trim();
+    return isCurrentDifyIframeUrl(url) ? url : '';
   } catch {
     return '';
   }
@@ -398,11 +421,16 @@ export function readCachedDifyIframeUrl(userId = getDifyChatbotUserId()): string
 
 function writeCachedDifyIframeUrl(userId: string, url: string): void {
   const trimmed = String(url || '').trim();
-  if (!trimmed) return;
-  sessionStorage.setItem(
-    DIFY_IFRAME_URL_CACHE_KEY,
-    JSON.stringify({ userId, url: trimmed, at: Date.now() }),
-  );
+  if (!trimmed || !isCurrentDifyIframeUrl(trimmed)) return;
+  try {
+    clearLegacyDifyIframeUrlCache();
+    sessionStorage.setItem(
+      DIFY_IFRAME_URL_CACHE_KEY,
+      JSON.stringify({ userId, url: trimmed, at: Date.now() }),
+    );
+  } catch {
+    // 缓存不可用不影响 iframe 打开。
+  }
 }
 
 let assistantPrepareGeneration = 0;
