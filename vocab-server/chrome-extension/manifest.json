@@ -1,0 +1,31 @@
+{
+  "manifest_version": 3,
+  "name": "Super-Agent 视频采集助手",
+  "version": "1.0.0",
+  "description": "一键提取当前 YouTube / B站 视频字幕或音频并送入 Super-Agent 提纯学习（免配置）",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://app.liujingzhuwo.site/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "采集到 Super-Agent",
+    "default_icon": {
+      "16": "icon-16.png",
+      "48": "icon-48.png",
+      "128": "icon-128.png"
+    }
+  },
+  "icons": {
+    "16": "icon-16.png",
+    "48": "icon-48.png",
+    "128": "icon-128.png"
+  }
+}
