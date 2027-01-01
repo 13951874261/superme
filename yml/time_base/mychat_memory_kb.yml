@@ -35,7 +35,7 @@ workflow:
     selector:
     - conversation
     - LLM_A_Title
-    value: Gemini 3.1 Pro
+    value: Gemini
     value_type: string
   - description: 三路并行答疑：路由B（节点 e2222222...）对应模型的展示标题；用于最终拼接回复的动态标题。
     id: 5c4e1c8a-9a3c-4a2d-9c38-27d8d6d5e102
@@ -43,7 +43,7 @@ workflow:
     selector:
     - conversation
     - LLM_B_Title
-    value: Claude Sonnet 4.6（思考）
+    value: Claude
     value_type: string
   - description: 三路并行答疑：路由C（节点 e3333333...）对应模型的展示标题；用于最终拼接回复的动态标题。
     id: 1a8c7d6e-5b2e-4d13-8a1f-4e2d9a6f2103
@@ -51,9 +51,9 @@ workflow:
     selector:
     - conversation
     - LLM_C_Title
-    value: Claude Opus 4.6（思考）
+    value: GPT
     value_type: string
-  - description: 本轮完整用户可见回复（Gemini 3.1 Pro / Claude Sonnet 4.6 / Claude Opus 4.6 长文
+  - description: 本轮完整用户可见回复（Gemini / Claude / GPT 长文
       + 对比汇总），由「拼接长文与汇总」后经赋值节点写入
     id: d2e3f4a5-b6c7-4d8e-9f0a-111122223333
     name: Last_Aggregated_Table
@@ -689,7 +689,7 @@ workflow:
 
             '
         selected: false
-        title: 并行答疑·Gemini 3.1 Pro
+        title: 并行答疑·Gemini
         type: llm
         vision:
           enabled: false
@@ -776,7 +776,7 @@ workflow:
 
             '
         selected: false
-        title: 并行答疑·Claude Sonnet 4.6（思考）
+        title: 并行答疑·Claude
         type: llm
         vision:
           enabled: false
@@ -863,7 +863,7 @@ workflow:
 
             '
         selected: false
-        title: 并行答疑·Claude Opus 4.6（思考）
+        title: 并行答疑·GPT
         type: llm
         vision:
           enabled: false
@@ -1017,7 +1017,7 @@ workflow:
 
             用户本轮输入：{{#sys.query#}}
 
-            用户本轮可见的助手输出（Gemini / Sonnet / Opus 三模型对比表）：{{#e4444444-4444-4444-8444-444444444444.text#}}
+            用户本轮可见的助手输出（Gemini / Claude / GPT 三模型对比表）：{{#e4444444-4444-4444-8444-444444444444.text#}}
 
             任务：
 
@@ -1595,7 +1595,7 @@ workflow:
           \ sep\n        + \"## 三模型对比汇总（表格与综合建议）\\n\\n\" + agg\n    )\n    return\
           \ {\"full_reply\": body}\n"
         code_language: python3
-        desc: 在表格聚合完成后执行；顺序输出 Gemini / Sonnet / Opus 全文，再接当前汇总表内容。
+        desc: 在表格聚合完成后执行；顺序输出 Gemini / Claude / GPT 全文，再接当前汇总表内容。
         outputs:
           full_reply:
             children: null

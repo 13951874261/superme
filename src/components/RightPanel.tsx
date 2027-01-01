@@ -1,6 +1,6 @@
 import React, { useState, useEffect, memo, useRef } from 'react';
 import { AnchoredPopover } from './overlays/AnchoredOverlayHost';
-import { X, BrainCircuit, Globe, BookOpen, Volume2, ShieldCheck, HelpCircle, Check, Loader2, Clock, SlidersHorizontal } from 'lucide-react';
+import { X, BrainCircuit, Globe, BookOpen, Volume2, ShieldCheck, HelpCircle, Check, Loader2, Clock, SlidersHorizontal, Maximize2, Minimize2, ExternalLink } from 'lucide-react';
 import { getVocabByWord, getVocabItem, queryDictionaryWithCache, type VocabEntry } from '../services/vocabAPI';
 import { EnEnBusinessView, EnZhBidirectionalView, ZhModernView } from './DictionaryPanel';
 import MemoryAidPanel from './MemoryAidPanel';
@@ -13,9 +13,39 @@ import {
   invalidateMemoryPackCache,
   getDifyEmbedInputOverrides,
   setDifyEmbedInputOverrides,
+  prepareDifyAssistantIframe,
 } from '../utils/difyChatbot';
 import { playClick, playReveal, playSwitch } from '../utils/soundEffects';
 import { GLOBAL_SPRING } from '../utils/motion';
+
+type PanelWidthMode = 'standard' | 'wide' | 'full' | 'custom';
+
+const RIGHT_PANEL_WIDTH_MODE_KEY = 'super_agent_right_panel_width_mode';
+const RIGHT_PANEL_CUSTOM_PX_KEY = 'super_agent_right_panel_custom_px';
+const MIN_PANEL_WIDTH_PX = 400;
+
+function clampPanelWidthPx(px: number): number {
+  const maxPx = typeof window !== 'undefined'
+    ? Math.max(MIN_PANEL_WIDTH_PX, Math.round(window.innerWidth * 0.92))
+    : 1280;
+  return Math.max(MIN_PANEL_WIDTH_PX, Math.min(maxPx, Math.round(px)));
+}
+
+function readInitialWidthMode(): PanelWidthMode {
+  try {
+    const val = localStorage.getItem(RIGHT_PANEL_WIDTH_MODE_KEY);
+    if (val === 'standard' || val === 'wide' || val === 'full' || val === 'custom') return val;
+  } catch {}
+  return 'standard';
+}
+
+function readInitialCustomWidth(): number {
+  try {
+    const raw = Number(localStorage.getItem(RIGHT_PANEL_CUSTOM_PX_KEY));
+    if (Number.isFinite(raw) && raw >= MIN_PANEL_WIDTH_PX) return clampPanelWidthPx(raw);
+  } catch {}
+  return 760;
+}
 
 interface RightPanelProps {
   isOpen: boolean;
@@ -40,6 +70,139 @@ function RightPanelComponent({ isOpen, onClose, activeTab, setActiveTab, wordDat
   const [dictLoading, setDictLoading] = useState(false);
   // 首次真正打开助手 Tab 后再挂载 Dify iframe，随后保持常驻不随关闭卸载
   const [hasOpenedAssistant, setHasOpenedAssistant] = useState(false);
+  const [widthMode, setWidthMode] = useState<PanelWidthMode>(() => readInitialWidthMode());
+  const [customWidthPx, setCustomWidthPx] = useState<number>(() => readInitialCustomWidth());
+  const [isResizing, setIsResizing] = useState(false);
+  const [isDesktopViewport, setIsDesktopViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+  );
+  const [assistantUrl, setAssistantUrl] = useState('');
+  const latestCustomPxRef = useRef(customWidthPx);
+  latestCustomPxRef.current = customWidthPx;
+
+  const persistWidthMode = (mode: PanelWidthMode) => {
+    setWidthMode(mode);
+    try {
+      localStorage.setItem(RIGHT_PANEL_WIDTH_MODE_KEY, mode);
+    } catch {}
+  };
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onResize = () => {
+      setIsDesktopViewport(window.innerWidth >= 1024);
+      setCustomWidthPx((prev) => clampPanelWidthPx(prev));
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  useEffect(() => {
+    const onUrlReady = (event: Event) => {
+      const url = (event as CustomEvent<{ url?: string }>).detail?.url;
+      if (url) setAssistantUrl(url);
+    };
+    const onAssistantOpen = (event: Event) => {
+      const preferWide = Boolean((event as CustomEvent<{ preferWide?: boolean }>).detail?.preferWide);
+      if (!preferWide) return;
+      setWidthMode((prev) => {
+        if (prev === 'standard') {
+          try {
+            localStorage.setItem(RIGHT_PANEL_WIDTH_MODE_KEY, 'wide');
+          } catch {}
+          return 'wide';
+        }
+        return prev;
+      });
+    };
+    window.addEventListener('dify-assistant-url-ready', onUrlReady);
+    window.addEventListener('dify-assistant-open', onAssistantOpen);
+    return () => {
+      window.removeEventListener('dify-assistant-url-ready', onUrlReady);
+      window.removeEventListener('dify-assistant-open', onAssistantOpen);
+    };
+  }, []);
+
+  // 全屏态按 Escape 优先退出全屏回到宽屏，避免误关整个对话面板
+  useEffect(() => {
+    if (!isOpen || activeTab !== 'assistant' || widthMode !== 'full') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopImmediatePropagation();
+        e.preventDefault();
+        persistWidthMode('wide');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [isOpen, activeTab, widthMode]);
+
+  useEffect(() => {
+    if (!isResizing) return;
+    const onPointerMove = (e: PointerEvent) => {
+      const next = clampPanelWidthPx(window.innerWidth - e.clientX);
+      latestCustomPxRef.current = next;
+      setCustomWidthPx(next);
+      setWidthMode('custom');
+    };
+    const onPointerUp = () => {
+      setIsResizing(false);
+      try {
+        localStorage.setItem(RIGHT_PANEL_WIDTH_MODE_KEY, 'custom');
+        localStorage.setItem(RIGHT_PANEL_CUSTOM_PX_KEY, String(latestCustomPxRef.current));
+      } catch {}
+    };
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerUp);
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
+    };
+  }, [isResizing]);
+
+  const handleCycleWidth = () => {
+    playClick();
+    if (widthMode === 'standard') {
+      persistWidthMode('wide');
+    } else if (widthMode === 'wide' || widthMode === 'custom') {
+      persistWidthMode('full');
+    } else {
+      persistWidthMode('standard');
+    }
+  };
+
+  const handleOpenExternal = async () => {
+    playClick();
+    try {
+      const url = assistantUrl || await prepareDifyAssistantIframe(false);
+      if (url) {
+        setAssistantUrl(url);
+        window.open(url, '_blank', 'noopener,noreferrer');
+      }
+    } catch (err) {
+      console.error('[RightPanel] failed to open assistant externally', err);
+    }
+  };
+
+  const isExpandedAssistant = activeTab === 'assistant' && isDesktopViewport;
+  const panelWidthClass = !isExpandedAssistant || widthMode === 'standard'
+    ? 'w-full max-w-[400px]'
+    : widthMode === 'wide'
+      ? 'w-[min(68vw,1080px)] max-w-none'
+      : widthMode === 'full'
+        ? 'w-[92vw] max-w-none'
+        : 'max-w-none';
+  const panelWidthStyle = isExpandedAssistant && widthMode === 'custom'
+    ? { width: `${clampPanelWidthPx(customWidthPx)}px` }
+    : undefined;
+  const widthToggleLabel = widthMode === 'standard' ? '宽屏' : widthMode === 'full' ? '还原' : '全屏';
+  const widthToggleTitle = widthMode === 'standard'
+    ? '切换为宽屏（约 68% 视宽，完整展示对比表）'
+    : widthMode === 'full'
+      ? '还原为标准窄栏（400px）'
+      : '切换为全屏（92% 视宽）';
 
   useEffect(() => {
     if (isOpen && activeTab === 'assistant') {
@@ -208,9 +371,28 @@ function RightPanelComponent({ isOpen, onClose, activeTab, setActiveTab, wordDat
         initial={false}
         animate={{ x: 0 }}
         transition={GLOBAL_SPRING}
-        className={`motion-layer fixed top-0 right-0 h-screen w-full max-w-[400px] border-l border-zinc-150 bg-gradient-to-b ${bgEnabled ? 'from-zinc-50/70 to-white/60' : 'from-zinc-50 to-white'} backdrop-blur-md flex flex-col shadow-[-16px_0_40px_rgba(0,0,0,0.015)] overflow-hidden transform-gpu will-change-transform ${isOpen ? 'z-[var(--overlay-z-panel)]' : 'invisible pointer-events-none z-0'}`}
+        style={panelWidthStyle}
+        className={`motion-layer fixed top-0 right-0 h-screen ${panelWidthClass} border-l border-zinc-150 bg-gradient-to-b ${bgEnabled ? 'from-zinc-50/70 to-white/60' : 'from-zinc-50 to-white'} backdrop-blur-md flex flex-col ${isExpandedAssistant && widthMode !== 'standard' ? 'shadow-[-24px_0_60px_rgba(0,0,0,0.12)]' : 'shadow-[-16px_0_40px_rgba(0,0,0,0.015)]'} overflow-hidden transform-gpu will-change-transform ${isResizing ? '' : 'transition-[width] duration-200 ease-out'} ${isOpen ? 'z-[var(--overlay-z-panel)]' : 'invisible pointer-events-none z-0'}`}
         aria-hidden={!isOpen}
       >
+          {/* 左边缘拖拽调宽手柄（仅桌面端助手 Tab 可用） */}
+          {activeTab === 'assistant' && (
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="拖动调整助手面板宽度"
+              data-testid="right-panel-resize-handle"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                setIsResizing(true);
+              }}
+              className="hidden lg:flex absolute left-0 top-0 bottom-0 w-2 -translate-x-[1px] z-40 cursor-col-resize items-center justify-center group"
+              title="拖动调整助手面板宽度"
+            >
+              <div className={`w-[3px] h-full transition-colors ${isResizing ? 'bg-[#FF5722]' : 'bg-transparent group-hover:bg-[#FF5722]/70'}`} />
+              <div className={`absolute w-1 h-10 rounded-full transition-opacity ${isResizing ? 'bg-[#FF5722] opacity-100' : 'bg-zinc-400 opacity-0 group-hover:opacity-100'}`} />
+            </div>
+          )}
 
           {/* 头部 Tab 区域（双层结构：避免 400px 面板内 Tab 与工具按钮重叠） */}
           <div className={`border-b border-zinc-200 ${bgEnabled ? 'bg-white/60' : 'bg-white'} shrink-0 transition-colors duration-300 min-w-0`}>
@@ -297,6 +479,32 @@ function RightPanelComponent({ isOpen, onClose, activeTab, setActiveTab, wordDat
               {activeTab === 'assistant' && (
                 <div className="flex items-center gap-1.5 shrink-0">
                   <button
+                    type="button"
+                    data-testid="right-panel-width-toggle"
+                    aria-label={widthToggleTitle}
+                    onClick={handleCycleWidth}
+                    className="hidden lg:inline-flex items-center gap-1 h-7 px-2.5 rounded-full border border-gray-150 bg-white/80 text-[9px] font-black uppercase tracking-wider text-gray-600 hover:text-[#FF5722] hover:border-[#FF5722]/30 transition cursor-pointer whitespace-nowrap"
+                    title={widthToggleTitle}
+                  >
+                    {widthMode === 'full' ? (
+                      <Minimize2 className="w-3 h-3" />
+                    ) : (
+                      <Maximize2 className="w-3 h-3" />
+                    )}
+                    {widthToggleLabel}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="right-panel-open-external"
+                    aria-label="在新标签页满屏打开对话"
+                    onClick={() => void handleOpenExternal()}
+                    className="inline-flex items-center gap-1 h-7 px-2.5 rounded-full border border-gray-150 bg-white/80 text-[9px] font-black uppercase tracking-wider text-gray-600 hover:text-[#1C64F2] hover:border-[#1C64F2]/30 transition cursor-pointer whitespace-nowrap"
+                    title="在新标签页满屏打开对话"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    新窗
+                  </button>
+                  <button
                     ref={settingsButtonRef}
                     type="button"
                     onClick={() => {
@@ -326,10 +534,13 @@ function RightPanelComponent({ isOpen, onClose, activeTab, setActiveTab, wordDat
 
           {/* 内容区域：助手 iframe 常驻，切换词义解析时只隐藏不卸载 */}
           <div className="flex-1 overflow-hidden min-h-0 bg-white relative">
+            {isResizing && (
+              <div className="absolute inset-0 z-30 cursor-col-resize bg-transparent" aria-hidden />
+            )}
             <div
               className={`w-full h-full ${
                 activeTab === 'assistant' ? '' : 'invisible pointer-events-none absolute inset-0'
-              }`}
+              } ${isResizing ? 'pointer-events-none' : ''}`}
             >
               {hasOpenedAssistant && <DifyAssistantFrame refreshKey={profile} />}
             </div>

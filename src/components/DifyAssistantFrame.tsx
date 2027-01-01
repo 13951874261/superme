@@ -71,6 +71,11 @@ export default function DifyAssistantFrame({ refreshKey = '' }: DifyAssistantFra
     };
   }, [refreshKey, openNonce]);
 
+  useEffect(() => {
+    if (!iframeSrc) return;
+    window.dispatchEvent(new CustomEvent('dify-assistant-url-ready', { detail: { url: iframeSrc } }));
+  }, [iframeSrc]);
+
   if (error) {
     return (
       <div className="flex h-full items-center justify-center p-6 text-center text-xs text-red-500">
